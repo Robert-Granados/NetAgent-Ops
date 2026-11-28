@@ -1,0 +1,185 @@
+---
+# T4 · crear_vlan_switches · cambio idempotente con verificación por switch.
+# Fases: prelectura de TODOS → validación global → aplicación solo donde falta →
+# postverificación → agregado de un único JSON en `resultado_path`.
+- name: T4 · preleer la VLAN en todos los destinos
+  hosts: switches_ios
+  gather_facts: false
+  tasks:
+    - name: Validar destinos autorizados
+      ansible.builtin.assert:
+        that:
+          - targets is defined
+          - vlan_id is defined
+          - vlan_name is defined
+          - targets | length >= 1
+          - targets | length <= 8
+          - inventory_hostname in targets
+        fail_msg: "targets vacío, demasiado largo o con un switch no solicitado."
+      delegate_to: localhost
+      become: false
+
+    - name: Consultar el inventario de VLAN antes de escribir
+      cisco.ios.ios_vlans:
+        state: gathered
+      register: vlans_previas
+      ignore_errors: true
+
+    - name: Normalizar la prelectura
+      ansible.builtin.set_fact:
+        resultado_previo:
+          equipo: "{{ inventory_hostname }}"
+          ok: "{{ (vlans_previas.failed | default(false)) == false and vlans_previas.gathered is defined }}"
+          existe: "{{ (coincidencias | length) > 0 }}"
+          nombre: "{{ (coincidencias | first).name | default(none) }}"
+      vars:
+        coincidencias: "{{ vlans_previas.gathered | default([]) | selectattr('vlan_id', 'equalto', vlan_id | int) | list }}"
+
+    - name: Guardar fragmento de prelectura
+      ansible.builtin.copy:
+        content: "{{ resultado_previo | to_nice_json }}"
+        dest: "{{ fragmentos_dir }}/pre/{{ inventory_hostname }}.json"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+- name: T4 · validar el grupo completo y decidir dónde hace falta crear
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Leer prelecturas
+      ansible.builtin.slurp:
+        src: "{{ fragmentos_dir }}/pre/{{ item }}.json"
+      loop: "{{ targets }}"
+      register: preleidas
+      ignore_errors: true
+
+    - name: Normalizar las prelecturas del grupo
+      ansible.builtin.set_fact:
+        lecturas: "{{ preleidas.results | selectattr('failed', 'equalto', false) | map(attribute='content') | map('b64decode') | map('from_json') | list }}"
+        lecturas_fallidas: "{{ preleidas.results | selectattr('failed', 'equalto', true) | map(attribute='item') | list }}"
+
+    - name: Calcular conflictos y destinos que necesitan cambio
+      ansible.builtin.set_fact:
+        conflictos: "{{ lecturas | selectattr('existe', 'equalto', true) | rejectattr('nombre', 'equalto', vlan_name) | map(attribute='equipo') | list }}"
+        faltan: "{{ lecturas | selectattr('existe', 'equalto', false) | map(attribute='equipo') | list }}"
+
+    - name: Detener toda la operación si hay duda o conflicto
+      ansible.builtin.assert:
+        that:
+          - lecturas_fallidas | length == 0
+          - (lecturas | selectattr('ok', 'equalto', false) | list | length) == 0
+          - conflictos | length == 0
+          - vlan_id | int >= 2
+          - vlan_id | int <= 4094
+          - vlan_id | int not in [99, 1002, 1003, 1004, 1005]
+          - vlan_name is match('^[A-Z][A-Z0-9_-]{0,31}$')
+        fail_msg: "Prelectura incompleta, VLAN en conflicto o parámetros inválidos: no se aplica ningún cambio."
+
+    - name: Registrar el plan para la agregación final
+      ansible.builtin.copy:
+        content: "{{ {'faltan': faltan, 'correctos': (targets | difference(faltan))} | to_nice_json }}"
+        dest: "{{ plan_path }}"
+        mode: "0600"
+
+    - name: Habilitar el grupo de switches a modificar
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: vlan_a_crear
+        ansible_host: "{{ hostvars[item]['ansible_host'] }}"
+        ansible_user: "{{ hostvars[item]['ansible_user'] }}"
+        ansible_password: "{{ hostvars[item]['ansible_password'] }}"
+        ansible_connection: ansible.netcommon.network_cli
+        ansible_network_os: cisco.ios.ios
+      loop: "{{ faltan }}"
+
+- name: T4 · crear y verificar la VLAN solo en los switches que la necesitan
+  hosts: vlan_a_crear
+  gather_facts: false
+  tasks:
+    - name: Crear la VLAN aprobada
+      cisco.ios.ios_vlans:
+        config:
+          - vlan_id: "{{ vlan_id | int }}"
+            name: "{{ vlan_name }}"
+        state: merged
+      register: cambio_vlan
+      ignore_errors: true
+
+    - name: Volver a leer la VLAN en el switch modificado
+      cisco.ios.ios_vlans:
+        state: gathered
+      register: verificacion_vlan
+      ignore_errors: true
+
+    - name: Guardar la configuración verificada
+      cisco.ios.ios_config:
+        save_when: modified
+      register: guardado
+      ignore_errors: true
+
+    - name: Normalizar el resultado de este switch
+      ansible.builtin.set_fact:
+        resultado_post:
+          equipo: "{{ inventory_hostname }}"
+          ok: "{{ (cambio_vlan.failed | default(false)) == false and (verificacion_vlan.failed | default(false)) == false and verificada and (guardado.failed | default(false)) == false }}"
+          changed: "{{ cambio_vlan.changed | default(false) }}"
+          verificada: "{{ verificada }}"
+      vars:
+        finales: "{{ verificacion_vlan.gathered | default([]) | selectattr('vlan_id', 'equalto', vlan_id | int) | list }}"
+        verificada: "{{ (finales | length) > 0 and (finales | first).name == vlan_name }}"
+
+    - name: Guardar fragmento de postverificación
+      ansible.builtin.copy:
+        content: "{{ resultado_post | to_nice_json }}"
+        dest: "{{ fragmentos_dir }}/post/{{ inventory_hostname }}.json"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+- name: T4 · agregar el resultado final
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Leer el plan
+      ansible.builtin.slurp:
+        src: "{{ plan_path }}"
+      register: plan_crudo
+
+    - name: Leer postverificaciones disponibles
+      ansible.builtin.slurp:
+        src: "{{ fragmentos_dir }}/post/{{ item }}.json"
+      loop: "{{ (plan_crudo.content | b64decode | from_json).faltan }}"
+      register: postleidas
+      ignore_errors: true
+
+    - name: Inicializar acumuladores de resultados
+      ansible.builtin.set_fact:
+        resultados_correctos: []
+        resultados_cambiados: []
+
+    - name: Armar resultados
+      ansible.builtin.set_fact:
+        resultados_correctos: "{{ resultados_correctos | default([]) + [{'equipo': item, 'ok': true, 'changed': false, 'verificada': true}] }}"
+      loop: "{{ (plan_crudo.content | b64decode | from_json).correctos }}"
+
+    - name: Armar resultados de los switches modificados
+      ansible.builtin.set_fact:
+        resultados_cambiados: "{{ resultados_cambiados | default([]) + [item.content | b64decode | from_json] }}"
+      loop: "{{ postleidas.results | selectattr('failed', 'equalto', false) | list }}"
+
+    - name: Escribir el JSON final
+      ansible.builtin.copy:
+        content: "{{ {
+          'ok': ((resultados_correctos | default([])) | length + (resultados_cambiados | default([])) | length) == (targets | length)
+                 and ((resultados_cambiados | default([])) | selectattr('ok', 'equalto', false) | list | length) == 0,
+          'operation': 'crear_vlan',
+          'vlan_id': vlan_id | int,
+          'vlan_name': vlan_name,
+          'results': (resultados_correctos | default([])) + (resultados_cambiados | default([])),
+          'errores': postleidas.results | selectattr('failed', 'equalto', true) | map(attribute='item') | list
+        } | to_nice_json }}"
+        dest: "{{ resultado_path }}"
+        mode: "0600"

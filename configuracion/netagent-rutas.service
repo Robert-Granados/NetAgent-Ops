@@ -1,0 +1,8 @@
+[Unit]
+Description=Rutas estáticas de NetAgent-Ops hacia GNS3 (virbr0)
+After=libvirtd.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/netagent-rutas.sh

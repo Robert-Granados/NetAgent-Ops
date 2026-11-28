@@ -1,0 +1,9 @@
+# Plantilla SIN secretos reales. Para usar Vault cifrado:
+#   ansible-vault create ansible/inventory/group_vars/switches_ios/vault.yml
+# y definir adentro:
+#   vault_usuario: netagent
+#   vault_password: <contraseña_del_laboratorio>
+#
+# El agente pasa --vault-password-file desde ANSIBLE_VAULT_PASSWORD_FILE
+# (archivo FUERA del repositorio). Si no se usa Vault, el inventario toma
+# NETAGENT_SSH_USERNAME / NETAGENT_SSH_PASSWORD del entorno (R8).

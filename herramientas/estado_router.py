@@ -8,8 +8,10 @@ import sys
 from getpass import getpass
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import Any
 
 import yaml
+from dotenv import load_dotenv
 from netmiko import ConnectHandler
 from netmiko.exceptions import (
     NetmikoAuthenticationException,
@@ -19,11 +21,29 @@ from netmiko.exceptions import (
 from paramiko import SSHException
 
 
-INVENTARIO = Path(__file__).resolve().parents[1] / "ansible" / "inventory" / "hosts.yml"
+RAIZ = Path(__file__).resolve().parents[1]
+INVENTARIO = RAIZ / "ansible" / "inventory" / "hosts.yml"
 ENCABEZADO_INTERFACES = ["Interface", "IP-Address", "OK?", "Method", "Status", "Protocol"]
 PATRON_GATEWAY = re.compile(
     r"Gateway of last resort is (\S+) to network 0\.0\.0\.0"
 )
+# Sincronizado con agente/catalogo.py (T5/T6); T1 solo lee este estado.
+PC1_IP = "192.168.10.10"
+ACL_PC1 = "NETAGENT_PC1"
+REGLA_PERMITIR = f"permit ip host {PC1_IP} any"
+REGLA_BLOQUEAR = f"deny ip host {PC1_IP} any"
+PATRON_ACCESS_GROUP = re.compile(
+    rf"ip access-group {re.escape(ACL_PC1)}\s+(in|out)", re.IGNORECASE
+)
+
+
+def cargar_entorno() -> None:
+    """Carga `.env` para uso manual de T1/T2 (el agente también lo hace)."""
+    load_dotenv(RAIZ / ".env", override=False)
+    if not os.getenv("NETAGENT_SSH_PASSWORD") and os.getenv("R1_PASSWORD"):
+        os.environ["NETAGENT_SSH_PASSWORD"] = os.environ["R1_PASSWORD"]
+    if not os.getenv("NETAGENT_SSH_USERNAME") and os.getenv("R1_USERNAME"):
+        os.environ["NETAGENT_SSH_USERNAME"] = os.environ["R1_USERNAME"]
 
 
 def obtener_host(equipo: str) -> str:
@@ -85,6 +105,31 @@ def analizar_ruta_por_defecto(salida: str) -> str | None:
     raise ValueError("No se pudo determinar la ruta por defecto a partir de show ip route.")
 
 
+def analizar_acl_pc1(reglas: str, grupos: str) -> dict[str, Any]:
+    """Resume la ACL de PC1 para la verificación de T5/T6 (solo lectura)."""
+    permite = REGLA_PERMITIR in reglas
+    deniega = REGLA_BLOQUEAR in reglas
+    if permite and deniega:
+        ace = "indeterminado"
+        permitido = None
+    elif permite:
+        ace = "permit"
+        permitido = True
+    elif deniega:
+        ace = "deny"
+        permitido = False
+    else:
+        ace = None
+        permitido = None
+    return {
+        "nombre": ACL_PC1,
+        "host": PC1_IP,
+        "ace": ace,
+        "aplicada": PATRON_ACCESS_GROUP.search(grupos) is not None,
+        "internet_permitido": permitido,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Consulta el estado de un router del laboratorio.")
     parser.add_argument("--equipo", required=True, choices=("r1", "r2"))
@@ -96,10 +141,12 @@ def main() -> int:
         "plataforma": "cisco_ios",
         "interfaces": [],
         "ruta_por_defecto": None,
+        "acl_pc1": None,
         "errores": [],
     }
 
     try:
+        cargar_entorno()
         host = obtener_host(equipo)
         usuario = os.getenv("NETAGENT_SSH_USERNAME", "netagent")
         clave = os.getenv("NETAGENT_SSH_PASSWORD")
@@ -118,7 +165,14 @@ def main() -> int:
         ) as router:
             interfaces = analizar_interfaces(router.send_command("show ip interface brief"))
             ruta = analizar_ruta_por_defecto(router.send_command("show ip route"))
-        resultado.update(ok=True, interfaces=interfaces, ruta_por_defecto=ruta)
+            acl = None
+            if equipo == "r2":
+                reglas = router.send_command(f"show ip access-lists {ACL_PC1}")
+                grupos = router.send_command("show running-config | include ip access-group")
+                acl = analizar_acl_pc1(reglas, grupos)
+        resultado.update(
+            ok=True, interfaces=interfaces, ruta_por_defecto=ruta, acl_pc1=acl
+        )
 
     except NetmikoAuthenticationException:
         resultado["errores"].append("El router rechazó las credenciales SSH.")

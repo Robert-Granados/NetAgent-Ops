@@ -1,0 +1,404 @@
+# NetAgent-Ops · Proyecto 2 (Grupo 5)
+
+Agente local que interpreta instrucciones en lenguaje natural y actúa sobre la red
+**solo** mediante un catálogo cerrado de seis herramientas: T1–T4 del Proyecto 1 y
+T5/T6 como extensión para permitir o bloquear el acceso a Internet de PC1 en r2.
+Modelo local con Ollama + orquestación LangGraph + host de control Linux.
+
+## Estado actual
+
+Implementación completa de las seis herramientas y de la cadena del agente,
+validada con equipos reales (r1, r2, sw1, sw2), incluidos el caso combinado
+T3 → T1 → T2 → T1 del P1 §4.3 y los casos T1 → T5/T6 → T1 de la ACL de PC1.
+**37 pruebas** automatizadas pasan.
+
+| Capa / archivo | Contenido |
+|---|---|
+| `agente/catalogo.py` | 6 herramientas con JSON Schema, tipo lectura/cambio, roles y ejecutor fijo |
+| `agente/validaciones.py` | rechazo de nombres, campos extra, alias, rangos y pares router/salto |
+| `agente/llm.py` | cliente `POST /api/chat` de Ollama y extracción de `tool_calls` |
+| `agente/aprobaciones.py` | aprobación vinculada, de un solo uso y con caducidad de 5 min |
+| `agente/gateway.py` | valida, exige aprobación, comprueba preestado y ejecuta sin `shell` |
+| `agente/controlador.py` | entorno, credenciales, interacción humana y auditoría JSONL |
+| `agente/grafo.py` | `interrupt()` de LangGraph: lectura (o T3 + T1 en el caso combinado) → propuesta → aprobación → cambio → verificación |
+| `agente/main.py` | CLI; reanuda con `Command(resume=...)` y el mismo `thread_id` |
+| `agente/ejecutar_playbook.py` | adaptador T3–T6: `-e` con JSON, `--limit`, sin salida cruda |
+| `herramientas/estado_router.py` | T1 · lectura de interfaces, ruta por defecto y estado de la ACL de PC1 en r2 (SSH/Netmiko) |
+| `herramientas/configurar_ruta.py` | T2 · lógica extraíble + CLI manual con `SI` (r1 y r2) |
+| `herramientas/rutas_laboratorio.sh` | rutas persistentes hacia GNS3 (descubre el GW por DHCP) |
+| `configuracion/netagent-rutas.{service,timer}` | reaplicación cada minuto y en cada arranque |
+| `ansible/playbooks/leer_vlans.yml` | T3 · prelectura de VLAN por switch y agregado en un JSON |
+| `ansible/playbooks/crear_vlan.yml` | T4 · prelectura → validación → creación → verificación |
+| `ansible/playbooks/permitir_internet_pc1.yml` | T5 · ACL `NETAGENT_PC1` en r2 (`permit ip host 192.168.10.10 any`), idempotente y verificada |
+| `ansible/playbooks/bloquear_internet_pc1.yml` | T6 · ACL `NETAGENT_PC1` en r2 (`deny ip host 192.168.10.10 any` + `permit ip any any`), idempotente y verificada |
+
+Los cinco casos y sus repeticiones de idempotencia ya fueron ensayados con equipos
+reales. El informe final en PDF y el ZIP de entrega están en
+`P2_Final_Grupo5.zip` (estructura `P2_Final_Grupo5/`). El ZIP de avance con un
+caso completo queda en `P2_Avance_Grupo5.zip`.
+
+## Red del laboratorio y rutas desde el host
+
+| Alias | IP de gestión | Acceso |
+|---|---|---|
+| `r1` | `10.1.1.1` | SSH `netagent` OK |
+| `r2` | `192.168.99.1` | SSH `netagent` OK (llaves RSA generadas) |
+| `sw1` | `192.168.99.11` | SSH `netagent` OK |
+| `sw2` | `192.168.99.12` | SSH `netagent` OK |
+| GW | `192.168.122.253` | descubierto por DHCP de `virbr0` |
+
+Las rutas se instalan una vez y se reaplican solas:
+
+```bash
+sudo install -m 0755 herramientas/rutas_laboratorio.sh /usr/local/bin/netagent-rutas.sh
+sudo install -m 0644 configuracion/netagent-rutas.service /etc/systemd/system/
+sudo install -m 0644 configuracion/netagent-rutas.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now netagent-rutas.timer
+
+/usr/local/bin/netagent-rutas.sh --check   # sin root, solo muestra las rutas
+ip -4 route show | grep -E '10\.1\.1\.1|192\.168\.99\.'
+systemctl is-active netagent-rutas.timer
+```
+
+El script usa `ip route replace` (idempotente) y toma el siguiente salto del
+archivo de DHCP de libvirt, así que no se rompe si la IP del GW cambia.
+
+### r2: configuración aplicada en consola
+
+El error inicial de r2 **no** era de rutas: tenía el puerto 22 cerrado. Se aplicó
+por consola:
+
+```text
+enable
+configure terminal
+ username netagent privilege 15 secret <contraseña_del_laboratorio>
+ ip domain-name netagent.local
+ crypto key generate rsa modulus 1024
+ ip ssh version 2
+ line vty 0 4
+  login local
+  transport input ssh
+ exit
+end
+copy running-config startup-config
+show ip ssh
+```
+
+`show ip ssh` debe indicar `SSH Enabled - version 2.0`. Sin las llaves RSA, IOS
+rechaza `ip ssh version 2` con `Please create RSA keys...` y el puerto 22 sigue
+cerrado. Al generar las llaves cambió el host key de r2 (huella MD5
+`7b92ee3fb766499acdc19a81e3cb005f`), así que se reemplazó la entrada vieja en
+`~/.ssh/known_hosts`; de otro modo T1 falla cerrado por `ssh_strict=True`.
+No pegar la contraseña en el chat ni en archivos versionados.
+
+### ACL de PC1 en r2
+
+PC1 es `192.168.10.10/24` en la VLAN 10 (gateway `192.168.10.1` en
+`FastEthernet0/1.10`). T5/T6 solo cambian la ACL nombrada `NETAGENT_PC1` en r2
+y la aplican en la salida WAN `FastEthernet0/0 out` (hacia R1/`10.1.1.1`).
+No tocan las otras VLAN ni los enlaces internos: la regla final
+`permit ip any any` evita que el bloqueo de PC1 afecte al resto de la red.
+El estado final del ensayo quedó en **bloqueado**:
+
+```text
+Extended IP access list NETAGENT_PC1
+    10 deny ip host 192.168.10.10 any
+    20 permit ip any any
+interface FastEthernet0/0
+ ip access-group NETAGENT_PC1 out
+```
+
+Para volver a permitirlo, pedir T5; el cambio es idempotente, por lo que
+repetir la misma instrucción no escribe dos veces.
+
+## Instalación
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+.venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
+ollama serve                      # en otra terminal
+ollama pull qwen3:8b
+```
+
+Copiar `.env.example` a `.env` y completar las credenciales SSH en el host de
+control. `.env`, `.venv/` y `__pycache__/` están en `.gitignore`. Nunca pegar
+contraseñas en código, prompts, registros ni en el ZIP de entrega.
+
+## Replicar el proyecto paso a paso
+
+1. **Host de control.** Linux con Python 3.11+, acceso SSH a los cuatro equipos
+   y Ollama corriendo en el mismo host (nunca en los equipos de red). La
+   topología es la del P1: GW/R1/R2, SW1/SW2, VLAN 99 de gestión y R2 como
+   *router-on-a-stick*.
+2. **Copiar el proyecto y crear el entorno.**
+
+   ```bash
+   cd NetAgent-Ops
+   python -m venv .venv
+   .venv/bin/python -m pip install -r requirements.txt
+   .venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
+   ```
+
+3. **Configurar los secretos fuera del repositorio.**
+
+   ```bash
+   cp .env.example .env
+   # editar .env: NETAGENT_SSH_USERNAME, NETAGENT_SSH_PASSWORD,
+   # NETAGENT_OPERADOR, OLLAMA_HOST y OLLAMA_MODEL
+   ```
+
+   `.env` está en `.gitignore`. No pegar credenciales en prompts, registros ni
+   en el ZIP de entrega.
+4. **Levantar Ollama y bajar el modelo.**
+
+   ```bash
+   curl -fsSL https://ollama.com/install.sh | sh   # si no está instalado
+   ollama serve                                    # en otra terminal
+   ollama pull qwen3:8b
+   curl -s http://127.0.0.1:11434/api/tags | .venv/bin/python -m json.tool | grep -A3 qwen3
+   ```
+
+5. **Instalar las rutas persistentes hacia GNS3** con los comandos de la sección
+   "Red del laboratorio y rutas desde el host", y comprobar:
+
+   ```bash
+   ip -4 route show | grep -E '10\.1\.1\.1|192\.168\.99\.'
+   systemctl is-active netagent-rutas.timer
+   ```
+
+6. **Preparar los equipos.** Usuario `netagent` con privilegio 15 y SSHv2 en los
+   cuatro activos; llaves RSA en r2; VLAN 10, 20 y 99 creadas; trunk que permita
+   la VLAN 30; subinterfaces de R2 activas. Prueba rápida de lectura, sin LLM:
+
+   ```bash
+   set -a; . ./.env; set +a
+   .venv/bin/python herramientas/estado_router.py --equipo r1
+   ```
+
+7. **Poner el estado inicial del caso a demostrar** desde consola/SSH, no con
+   el agente:
+
+   | Caso | Estado inicial |
+   |---|---|
+   | 1 · r1 | `no ip route 0.0.0.0 0.0.0.0 10.0.0.1` |
+   | 2 · switches | `no vlan 30` en sw1 y sw2 |
+   | 3 · combinado | VLAN 30 `SERVIDORES` presente en ambos switches y r2 sin ruta por defecto |
+   | 4 · ACL permitir | r2 sin ACL `NETAGENT_PC1` o con la regla de bloqueo de PC1 |
+   | 5 · ACL bloquear | r2 con la regla de permiso de PC1 |
+
+   Tras cada cambio manual: `copy running-config startup-config`.
+8. **Ejecutar la instrucción** en la CLI (sección siguiente) y escribir `SI`
+   cuando aparezca la propuesta.
+9. **Repetir la misma instrucción**: la segunda ejecución no debe proponer
+   cambios (idempotencia, R6).
+10. **Verificar** con `python -m pytest -q tests/` y leyendo
+    `registros/sesiones/<fecha>-<id>.jsonl`.
+
+## Uso: cómo pedirle tareas al agente (y a Ollama)
+
+**No hay interfaz web ni chat.** La interfaz es la CLI de Python: uno escribe
+una instrucción en lenguaje natural y el agente elige qué herramienta del
+catálogo usar. Ollama **no ejecuta nada**: solo devuelve un JSON con el nombre
+de la herramienta y sus argumentos (`tool_calls`). La ejecución la hace
+`agente/gateway.py` con el script o playbook asociado, y solo después de tu
+aprobación.
+
+```text
+Vos -> CLI -> Ollama (elige herramienta) -> gateway (valida) -> T1..T6 -> verificación -> registro
+```
+
+Instrucciones listas para copiar y pegar:
+
+```bash
+.venv/bin/python -m agente.main --operador seidy "Revisá r1 y su ruta por defecto; si no la tiene, agregala vía 10.0.0.1"
+.venv/bin/python -m agente.main --operador seidy "Creá la VLAN 30 llamada SERVIDORES en sw1 y sw2"
+.venv/bin/python -m agente.main --operador seidy "La VLAN 30 está creada, pero el servidor no tiene salida. Revisá los switches y R2."
+.venv/bin/python -m agente.main --operador seidy "Dale acceso a Internet a PC1 en r2"
+.venv/bin/python -m agente.main --operador seidy "Bloqueá el acceso a Internet de PC1 en r2"
+```
+
+| Lo que escribís | Lo que decide el modelo | Lo que corre después de `SI` |
+|---|---|---|
+| "Verificá la VLAN 30 en sw1 y sw2" | Solo T3 · lectura | `leer_vlans.yml`, sin cambio |
+| "Revisá r1 y su ruta…" | T1, luego T2 | `estado_router.py`, luego `configurar_ruta.py` |
+| "Creá la VLAN 30…" | T3, luego T4 | `leer_vlans.yml`, luego `crear_vlan.yml` |
+| "La VLAN 30 está creada… Revisá los switches y R2" | T3 + T1, luego T2 | lectura de VLANs, lectura de r2 y `configurar_ruta.py` |
+| "Dale acceso a Internet a PC1 en r2" | T1, luego T5 | `estado_router.py`, luego `permitir_internet_pc1.yml` |
+| "Bloqueá el acceso a Internet de PC1 en r2" | T1, luego T6 | `estado_router.py`, luego `bloquear_internet_pc1.yml` |
+
+No hace falta nombrar la herramienta, pero sí conviene nombrar el alias
+(`r1`, `r2`, `sw1`, `sw2`) y el dato (VLAN 30, ruta vía `10.1.1.1`). Si la
+instrucción menciona switches **y** router, el agente hace las dos lecturas
+antes de proponer. Para la ACL de PC1 el host es fijo (`192.168.10.10`): no se
+pueden pedir otras IPs ni otros nombres de ACL. No funcionan pedidos como
+"ejecutá este playbook", IPs libres ni comandos arbitrarios: `validaciones.py`
+los rechaza antes de tocar la red.
+
+Ejemplo de sesión real:
+
+```text
+$ printf 'SI\n' | .venv/bin/python -m agente.main --operador seidy "Revisá r1 y su ruta por defecto"
+=== PROPUESTA DE CAMBIO (requiere aprobación) ===
+  Operación : configurar_ruta_estatica
+  Argumentos: {"destino": "0.0.0.0/0", "equipo": "r1", "siguiente_salto": "10.0.0.1"}
+¿Autoriza el cambio? Escriba SI para aprobar: SI
+
+=== RESULTADO ===
+Cambio aplicado y verificado en r1: ruta por defecto vía 10.0.0.1.
+```
+
+Otro ejemplo real, ya con la extensión T5/T6:
+
+```text
+$ printf 'SI\n' | .venv/bin/python -m agente.main --operador seidy "Bloqueá el acceso a Internet de PC1 en r2"
+=== PROPUESTA DE CAMBIO (requiere aprobación) ===
+  Operación : bloquear_internet_pc1
+  Argumentos: {"equipo": "r2", "host": "192.168.10.10"}
+  Motivo    : r2 no tiene la regla que bloquea el tráfico de PC1 (192.168.10.10) hacia Internet.
+¿Autoriza el cambio? Escriba SI para aprobar: SI
+
+=== RESULTADO ===
+Cambio aplicado y verificado en r2: ACL NETAGENT_PC1 bloquea a PC1 (192.168.10.10).
+```
+
+La aprobación la lee `Controlador.pedir_decision()`; acepta `SI`, `si`, `sí`,
+`S` o `yes`. Un `approved: true` escrito por el modelo no cuenta.
+
+### Ver qué contesta Ollama (solo diagnóstico)
+
+Podés llamar a la API directamente para inspeccionar la decisión, pero **eso no
+toca la red**:
+
+```bash
+cat > /tmp/herramienta.json <<'JSON'
+{
+  "model": "qwen3:8b",
+  "stream": false,
+  "messages": [
+    {"role": "system", "content": "Pedí exactamente UNA herramienta de LECTURA con los argumentos del esquema."},
+    {"role": "user", "content": "Revisá el estado de r1 y su ruta por defecto"}
+  ],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "leer_estado_router",
+      "description": "Consulta interfaces y ruta por defecto de un router autorizado.",
+      "parameters": {
+        "type": "object",
+        "properties": {"equipo": {"type": "string", "enum": ["r1", "r2"]}},
+        "required": ["equipo"],
+        "additionalProperties": false
+      },
+      "strict": true
+    }
+  }]
+}
+JSON
+curl -sS http://127.0.0.1:11434/api/chat -H 'Content-Type: application/json' -d @/tmp/herramienta.json
+```
+
+Respuesta real obtenida con `qwen3:8b`:
+
+```json
+{"message":{"tool_calls":[{"id":"call_n681hvw5","function":{"name":"leer_estado_router","arguments":{"equipo":"r1"}}}]}}
+```
+
+Ollama solo dijo `leer_estado_router(equipo="r1")`. Para que eso se ejecute hay
+que usar la CLI y aprobar. Con `ollama run qwen3:8b` obtenés chat normal: no
+recibe las definiciones de herramientas y no ejecuta nada.
+
+### Modo manual (solo diagnóstico; saltea aprobación y registro)
+
+```bash
+set -a; . ./.env; set +a
+.venv/bin/python herramientas/estado_router.py --equipo r1
+.venv/bin/python - <<'PY'
+from pathlib import Path
+from agente.controlador import cargar_entorno
+from agente.ejecutar_playbook import ejecutar_playbook
+
+cargar_entorno()
+print(ejecutar_playbook(
+    "leer_vlans.yml",
+    "leer_vlans_switches",
+    {"targets": ["sw1", "sw2"], "vlan_id": 30},
+    raiz=Path("."),
+))
+PY
+```
+
+No llames a `crear_vlan.yml` ni a `configurar_ruta.py` de esta forma en la
+demo: perderías la aprobación humana, la verificación del grafo y el registro
+de la sesión.
+
+Flujo interno de cada sesión: el modelo propone una herramienta de LECTURA
+(T1/T3) → el gateway la valida y ejecuta → el modelo propone un CAMBIO (T2/T4/T5/T6)
+sobre ese JSON → **la CLI pide `SI`** → el gateway consume la aprobación,
+ejecuta y vuelve a leer para verificar. Cada sesión genera
+`registros/sesiones/<fecha>-<id>.jsonl` con `solicitud → lectura_previa →
+propuesta → aprobacion → ejecucion → verificacion → resultado`, con campos
+sensibles redactados.
+
+## Evidencia real (28/11/2026)
+
+- Modelo `qwen3:8b`, digest
+  `500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41`.
+  `tool_calls` verificados con el esquema exacto del catálogo (incluye `strict: true`).
+- Caso 1 (r1 sin ruta por defecto):
+  `registros/sesiones/20261128T193420Z-40e0912409b4.jsonl` → T1 sin ruta,
+  propuesta y aprobación, T2 `changed: true`, T1 final `10.0.0.1`.
+  Repetición sin cambio: `20261128T195841Z-9b8cab7c20ca.jsonl`.
+- Caso 2 (VLAN 30 `SERVIDORES`, como en el P1):
+  `registros/sesiones/20261128T193707Z-c331b7f0bcb6.jsonl` → T3 sin VLAN,
+  aprobación, T4 `changed: true` en sw1 y sw2, T3 final presente.
+  Repetición sin cambio: `20261128T194523Z-de3326c1b344.jsonl`.
+- Caso 3 combinado (T3 → T1 → T2 → T1):
+  `registros/sesiones/20261128T194033Z-c2af3aa65bdf.jsonl` → VLAN 30 presente,
+  r2 sin ruta, propuesta T2 vía `10.1.1.1`, aprobación, `changed: true` y
+  verificación final. Repetición sin cambio: `20261128T195438Z-a4d7243bba5d.jsonl`.
+- Caso 4 (permitir Internet de PC1 en r2):
+  `registros/sesiones/20261128T212836Z-1391b9ae61fe.jsonl` → T1 con ACL sin regla
+  de PC1, propuesta T5, aprobación, `changed: true` en r2 y T1 final con
+  `internet_permitido: true`. Repetición sin cambio:
+  `20261128T213112Z-3b5ccda6203d.jsonl`.
+- Caso 5 (bloquear Internet de PC1 en r2):
+  `registros/sesiones/20261128T213343Z-c223ad8c55e9.jsonl` → T1 con permiso de
+  PC1, propuesta T6, aprobación, `changed: true` en r2 y T1 final con
+  `internet_permitido: false`. Repetición sin cambio:
+  `20261128T213609Z-7d1e70ae9aac.jsonl`.
+- El intento `20261128T211452Z-7e40d4181c1b.jsonl` quedó registrado como fallo
+  de autenticación de Ansible antes de corregir el inventario del grupo
+  `routers_ios`; no se escribió en la red. Se conserva como auditoría.
+- 22 registros en total; ninguno contiene contraseñas ni claves. Los ensayos
+  del 24/11 (VLAN 40, primer caso de r2 y el intento fallido por doble
+  confirmación) se conservan como evidencia histórica de depuración.
+
+## Pruebas
+
+```bash
+python -m pytest -q tests/
+python -m compileall -q agente herramientas
+ANSIBLE_CONFIG=ansible/ansible.cfg .venv/bin/ansible-playbook \
+  -i ansible/inventory/hosts.yml --syntax-check ansible/playbooks/*.yml
+```
+
+## Notas de diseño
+
+- El LLM **nunca** elige archivos ni comandos: la asociación herramienta → ejecutable
+  es fija (`agente/catalogo.py`) y los argumentos se pasan como lista con `shell=False`.
+- `configurar_ruta.py` mantiene su `input()` para uso manual; el gateway lo invoca
+  con `--aprobado-por-agente` porque la aprobación ya fue validada y consumida
+  (no hay doble confirmación ni lectura de un `stdin` agotado).
+- Ansible solo devuelve al modelo el JSON escrito en `resultado_path`; la salida
+  cruda del playbook queda fuera del prompt.
+- T5/T6 son una extensión del catálogo de cuatro herramientas del P1: agregan
+  dos playbooks y reutilizan T1 como verificación con el campo opcional `acl_pc1`.
+  El host y el nombre de la ACL son constantes, no los elige el modelo.
+- Si `qwen3:8b` contesta en prosa en vez de `tool_calls`, el cliente hace un
+  solo reintento pidiendo la llamada estructurada; la validación local sigue
+  siendo la que autoriza o rechaza la operación.
+- Si una lectura falla, si la aprobación expira o si la verificación no coincide,
+  el sistema informa fallo o estado incierto: **nunca** informa éxito.

@@ -1,0 +1,134 @@
+---
+# T6 · bloquear_internet_pc1 · ACL nombrada en r2, idempotente y verificada.
+# La segunda ACE `permit ip any any` evita que el bloqueo de PC1 afecte a
+# las demás VLAN. Solo vuelve al modelo el JSON final de `resultado_path`.
+- name: T6 · validar los parámetros de la ACL de PC1
+  hosts: routers_ios
+  gather_facts: false
+  vars:
+    regla: deny
+    ace_pc1: "deny ip host {{ host }} any"
+    ace_contrario: "permit ip host {{ host }} any"
+  tasks:
+    - name: Rechazar cualquier parámetro fuera del catálogo
+      ansible.builtin.assert:
+        that:
+          - equipo is defined
+          - host is defined
+          - acl is defined
+          - inventory_hostname == equipo
+          - equipo == 'r2'
+          - host == '192.168.10.10'
+          - acl == 'NETAGENT_PC1'
+        fail_msg: "Parámetros fuera del catálogo: no se aplica ninguna ACL."
+
+    - name: Descubrir la interfaz WAN de r2 (enlace 10.1.1.0/30)
+      cisco.ios.ios_command:
+        commands: "show ip interface brief | include 10.1.1.2"
+      register: wan_bruto
+
+    - name: Normalizar la interfaz WAN
+      ansible.builtin.set_fact:
+        wan_if: "{{ wan_bruto.stdout[0].split()[0] }}"
+      when: (wan_bruto.stdout[0] | default('') | trim | length) > 0
+
+    - name: Fallar cerrado si no se identifica la salida WAN
+      ansible.builtin.assert:
+        that:
+          - wan_if is defined
+          - (wan_bruto.stdout[0] | default('') | trim | length) > 0
+        fail_msg: "No se pudo identificar la interfaz WAN de r2 (10.1.1.2)."
+
+    - name: Comprobar que no haya otra ACL aplicada en la salida WAN
+      cisco.ios.ios_command:
+        commands: "show running-config interface {{ wan_if }} | include ip access-group"
+      register: grupo_previo
+
+    - name: Rechazar una ACL ajena en la interfaz WAN
+      ansible.builtin.assert:
+        that:
+          - (grupo_previo.stdout[0] | default('') | trim | length) == 0
+            or (acl in grupo_previo.stdout[0])
+        fail_msg: "Ya hay otra ACL aplicada en {{ wan_if }}; se requiere revisión manual."
+
+    - name: Aplicar la ACL nombrada con la regla aprobada
+      cisco.ios.ios_acls:
+        config:
+          - afi: ipv4
+            acls:
+              - name: "{{ acl }}"
+                acl_type: extended
+                aces:
+                  - grant: "{{ regla }}"
+                    protocol: ip
+                    source:
+                      host: "{{ host }}"
+                    destination:
+                      any: true
+                  - grant: permit
+                    protocol: ip
+                    source:
+                      any: true
+                    destination:
+                      any: true
+        state: replaced
+      register: acl_cambio
+      ignore_errors: true
+
+    - name: Aplicar la ACL a la salida WAN
+      cisco.ios.ios_config:
+        parents: "interface {{ wan_if }}"
+        lines: "ip access-group {{ acl }} out"
+      register: grupo_cambio
+      ignore_errors: true
+
+    - name: Guardar la configuración si cambió
+      cisco.ios.ios_config:
+        save_when: modified
+      register: guardado
+      ignore_errors: true
+
+    - name: Volver a leer la ACL y su aplicación
+      cisco.ios.ios_command:
+        commands:
+          - "show ip access-lists {{ acl }}"
+          - "show running-config interface {{ wan_if }} | include ip access-group"
+      register: verificacion
+      ignore_errors: true
+
+    - name: Normalizar la postverificación
+      ansible.builtin.set_fact:
+        regla_visible: "{{ ace_pc1 in verificacion.stdout[0] }}"
+        regla_contraria: "{{ ace_contrario in verificacion.stdout[0] }}"
+        acl_aplicada: "{{ acl in verificacion.stdout[1] }}"
+        verificada: "{{ ace_pc1 in verificacion.stdout[0]
+                        and ace_contrario not in verificacion.stdout[0]
+                        and acl in verificacion.stdout[1] }}"
+        hubo_cambio: "{{ (acl_cambio.changed | default(false))
+                         or (grupo_cambio.changed | default(false)) }}"
+
+    - name: Escribir el resultado normalizado
+      ansible.builtin.copy:
+        content: "{{ {
+          'ok': verificada
+                and (acl_cambio.failed | default(false)) == false
+                and (grupo_cambio.failed | default(false)) == false
+                and (guardado.failed | default(false)) == false,
+          'operation': 'bloquear_internet_pc1',
+          'equipo': equipo,
+          'acl': acl,
+          'host': host,
+          'changed': hubo_cambio,
+          'verificada': verificada,
+          'results': [{
+            'equipo': equipo,
+            'ok': verificada,
+            'changed': hubo_cambio,
+            'verificada': verificada,
+          }],
+          'errores': [],
+        } | to_nice_json }}"
+        dest: "{{ resultado_path }}"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

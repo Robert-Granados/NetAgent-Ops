@@ -1,0 +1,74 @@
+---
+# T3 · leer_vlans_switches · operación de solo lectura.
+# Convención P1 §1.3: cada switch escribe un fragmento JSON en el host de control
+# y una última tarea local agrega un único objeto en `resultado_path`.
+- name: T3 · consultar la VLAN solicitada en cada switch
+  hosts: switches_ios
+  gather_facts: false
+  tasks:
+    - name: Validar destinos autorizados
+      ansible.builtin.assert:
+        that:
+          - targets is defined
+          - vlan_id is defined
+          - targets | length >= 1
+          - targets | length <= 8
+          - inventory_hostname in targets
+        fail_msg: "targets vacío, demasiado largo o con un switch no solicitado."
+      delegate_to: localhost
+      become: false
+
+    - name: Consultar el inventario de VLAN del switch
+      cisco.ios.ios_vlans:
+        state: gathered
+      register: vlans_actuales
+      ignore_errors: true
+
+    - name: Normalizar la lectura de este switch
+      ansible.builtin.set_fact:
+        resultado_equipo:
+          equipo: "{{ inventory_hostname }}"
+          ok: "{{ (vlans_actuales.failed | default(false)) == false and vlans_actuales.gathered is defined }}"
+          existe: "{{ (coincidencias | length) > 0 }}"
+          nombre: "{{ (coincidencias | first).name | default(none) }}"
+      vars:
+        coincidencias: "{{ vlans_actuales.gathered | default([]) | selectattr('vlan_id', 'equalto', vlan_id | int) | list }}"
+
+    - name: Escribir fragmento JSON en el host de control
+      ansible.builtin.copy:
+        content: "{{ resultado_equipo | to_nice_json }}"
+        dest: "{{ fragmentos_dir }}/{{ inventory_hostname }}.json"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+- name: T3 · agregar los resultados en un único JSON
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Leer los fragmentos de los destinos solicitados
+      ansible.builtin.slurp:
+        src: "{{ fragmentos_dir }}/{{ item }}.json"
+      loop: "{{ targets }}"
+      register: fragmentos
+      ignore_errors: true
+
+    - name: Construir y escribir el resultado normalizado
+      ansible.builtin.set_fact:
+        resultado_final:
+          ok: "{{ (correctos | length) == (targets | length) and (resultados | selectattr('ok', 'equalto', false) | list | length) == 0 }}"
+          operation: leer_vlans
+          vlan_id: "{{ vlan_id | int }}"
+          results: "{{ resultados }}"
+          errores: "{{ fallidos | map(attribute='item') | list }}"
+      vars:
+        correctos: "{{ fragmentos.results | selectattr('failed', 'equalto', false) | list }}"
+        fallidos: "{{ fragmentos.results | selectattr('failed', 'equalto', true) | list }}"
+        resultados: "{{ correctos | map(attribute='content') | map('b64decode') | map('from_json') | list }}"
+
+    - name: Guardar el JSON final
+      ansible.builtin.copy:
+        content: "{{ resultado_final | to_nice_json }}"
+        dest: "{{ resultado_path }}"
+        mode: "0600"

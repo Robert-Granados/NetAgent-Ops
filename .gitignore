@@ -6,3 +6,4 @@ __pycache__/
 .ansible/
 *.retry
 .venv-ssh-test/
+.zip
