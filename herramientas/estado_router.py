@@ -32,6 +32,19 @@ PC1_IP = "192.168.10.10"
 ACL_PC1 = "NETAGENT_PC1"
 REGLA_PERMITIR = f"permit ip host {PC1_IP} any"
 REGLA_BLOQUEAR = f"deny ip host {PC1_IP} any"
+# La ACL se evalúa en orden: una regla de PC1 después de `permit ip any any`
+# existe en la configuración pero nunca se alcanza. El parser debe distinguir
+# la regla presente de la regla efectiva.
+PATRON_ACE_PC1 = re.compile(
+    rf"^\s*(?P<secuencia>\d+)\s+(?P<grant>permit|deny)\s+ip\s+host\s+"
+    rf"{re.escape(PC1_IP)}\s+any(?:\s+\(.*\))?\s*$",
+    re.IGNORECASE,
+)
+PATRON_ACE_ANY = re.compile(
+    r"^\s*(?P<secuencia>\d+)\s+(?P<grant>permit|deny)\s+ip\s+any\s+any"
+    r"(?:\s+\(.*\))?\s*$",
+    re.IGNORECASE,
+)
 PATRON_ACCESS_GROUP = re.compile(
     rf"ip access-group {re.escape(ACL_PC1)}\s+(in|out)", re.IGNORECASE
 )
@@ -105,27 +118,81 @@ def analizar_ruta_por_defecto(salida: str) -> str | None:
     raise ValueError("No se pudo determinar la ruta por defecto a partir de show ip route.")
 
 
+def _reglas_acl_pc1(reglas: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Extrae las ACE de PC1 y las ACE comodín `ip any any`, con su secuencia."""
+    reglas_pc1: list[tuple[int, str]] = []
+    reglas_any: list[tuple[int, str]] = []
+    for linea in reglas.splitlines():
+        coincidencia = PATRON_ACE_PC1.match(linea)
+        if coincidencia:
+            reglas_pc1.append(
+                (int(coincidencia.group("secuencia")), coincidencia.group("grant").lower())
+            )
+            continue
+        coincidencia = PATRON_ACE_ANY.match(linea)
+        if coincidencia:
+            reglas_any.append(
+                (int(coincidencia.group("secuencia")), coincidencia.group("grant").lower())
+            )
+    return reglas_pc1, reglas_any
+
+
 def analizar_acl_pc1(reglas: str, grupos: str) -> dict[str, Any]:
-    """Resume la ACL de PC1 para la verificación de T5/T6 (solo lectura)."""
-    permite = REGLA_PERMITIR in reglas
-    deniega = REGLA_BLOQUEAR in reglas
-    if permite and deniega:
-        ace = "indeterminado"
-        permitido = None
-    elif permite:
-        ace = "permit"
-        permitido = True
-    elif deniega:
-        ace = "deny"
-        permitido = False
+    """Resume la ACL de PC1 para la verificación de T5/T6 (solo lectura).
+
+    `internet_permitido` es el resultado efectivo de la ACL, no la mera
+    presencia de una regla: si el `deny` de PC1 quedó después de un
+    `permit ip any any`, el tráfico sigue permitido y así se informa.
+    """
+    reglas_pc1, reglas_any = _reglas_acl_pc1(reglas)
+    aplicada = PATRON_ACCESS_GROUP.search(grupos) is not None
+
+    grants_pc1 = {grant for _, grant in reglas_pc1}
+    if len(grants_pc1) > 1:
+        regla_pc1: str | None = "indeterminado"
+    elif reglas_pc1:
+        regla_pc1 = min(reglas_pc1)[1]
     else:
+        regla_pc1 = None
+
+    secuencia_pc1 = min((secuencia for secuencia, _ in reglas_pc1), default=None)
+    secuencia_any = min((secuencia for secuencia, _ in reglas_any), default=None)
+    orden_valido = bool(reglas_pc1) and (
+        secuencia_any is None or (secuencia_pc1 is not None and secuencia_pc1 < secuencia_any)
+    )
+
+    if regla_pc1 == "indeterminado":
+        ace: str | None = "indeterminado"
+        permitido: bool | None = None
+    elif reglas_pc1:
+        secuencia, grant = min(reglas_pc1)
+        anteriores = [regla for regla in reglas_any if regla[0] < secuencia]
+        efectiva = min(anteriores)[1] if anteriores else grant
+        ace = efectiva
+        permitido = efectiva == "permit"
+    elif reglas_any:
+        _, grant = min(reglas_any)
+        ace = grant
+        permitido = grant == "permit"
+    else:
+        # Sin ACE que coincida, la ACL aplicada cae en el deny implícito.
         ace = None
-        permitido = None
+        permitido = None if aplicada is False else False
+
+    if not aplicada:
+        # Sin `ip access-group`, la ACL no filtra nada.
+        permitido = True
+        ace = None if regla_pc1 != "indeterminado" else "indeterminado"
+
     return {
         "nombre": ACL_PC1,
         "host": PC1_IP,
         "ace": ace,
-        "aplicada": PATRON_ACCESS_GROUP.search(grupos) is not None,
+        "regla_pc1": regla_pc1,
+        "secuencia_pc1": secuencia_pc1,
+        "secuencia_catch_all": secuencia_any,
+        "orden_valido": orden_valido,
+        "aplicada": aplicada,
         "internet_permitido": permitido,
     }
 

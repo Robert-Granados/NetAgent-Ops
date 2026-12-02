@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -74,8 +76,18 @@ def ejecutar_playbook(
 
         entorno = os.environ.copy()
         entorno["ANSIBLE_CONFIG"] = str(raiz / "ansible" / "ansible.cfg")
+        # Preferir el ansible-playbook del mismo entorno que ejecuta el agente.
+        # Si se usa el del sistema, puede fallar el KEX con IOS antiguos.
+        ejecutable = shutil.which("ansible-playbook")
+        candidato = Path(sys.executable).with_name("ansible-playbook")
+        if candidato.is_file() and (
+            not ejecutable or Path(ejecutable).resolve() != candidato.resolve()
+        ):
+            ejecutable = str(candidato)
+        if not ejecutable:
+            raise ErrorAdaptador("No se encontró ansible-playbook en el PATH.")
         argv = [
-            "ansible-playbook",
+            ejecutable,
             "-i",
             str(inventario),
             str(playbook),
@@ -107,9 +119,12 @@ def ejecutar_playbook(
             ) from error
 
         if proceso.returncode != 0:
+            detalle = (
+                f"{proceso.stdout.strip()[-800:]}\n"
+                f"{proceso.stderr.strip()[-400:]}"
+            ).strip()
             raise ErrorAdaptador(
-                f"Ansible terminó con código {proceso.returncode}: "
-                f"{proceso.stderr.strip()[-400:] or proceso.stdout.strip()[-400:]}"
+                f"Ansible terminó con código {proceso.returncode}: {detalle}"
             )
         if not resultado_path.is_file():
             raise ErrorAdaptador("Ansible no escribió el JSON en resultado_path.")

@@ -56,6 +56,38 @@ def _emitir(sesion_id: str, tipo: str, datos: dict[str, Any]) -> None:
             pass
 
 
+def _resumen_eventos(eventos: list[dict[str, Any]]) -> tuple[str, bool | None, list[str]]:
+    """Deriva el estado real de una sesión a partir de sus eventos.
+
+    `errores` vacío no significa éxito: una aprobación vencida o una
+    verificación fallida también deben mostrarse como error.
+    """
+    estado = "pendiente"
+    ok: bool | None = None
+    errores: list[str] = []
+    for ev in eventos:
+        nombre = ev.get("evento")
+        datos = ev.get("datos") or {}
+        if nombre == "error":
+            errores.append(str(datos.get("motivo") or "Error de ejecución"))
+            estado, ok = "error", False
+        elif nombre == "rechazo":
+            errores.append(str(datos.get("motivo") or "Llamada rechazada"))
+            estado, ok = "error", False
+        elif nombre == "resultado":
+            errores = [str(e) for e in (datos.get("errores") or [])]
+            respuesta = str(datos.get("respuesta") or "")
+            if respuesta.startswith("El operador no aprobó"):
+                estado, ok = "cancelada", False
+            elif errores or respuesta.startswith("No se ejecutó el cambio"):
+                estado, ok = "error", False
+                if not errores:
+                    errores = [respuesta]
+            else:
+                estado, ok = "completada", True
+    return estado, ok, errores
+
+
 def _listar_sesiones(limit: int = 30) -> list[dict[str, Any]]:
     archivos = sorted(SESIONES.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
     items = []
@@ -65,18 +97,21 @@ def _listar_sesiones(limit: int = 30) -> list[dict[str, Any]]:
             "ruta": str(ruta),
             "mtime": ruta.stat().st_mtime,
         }
+        eventos: list[dict[str, Any]] = []
         try:
             for linea in ruta.read_text(encoding="utf-8").splitlines():
                 ev = json.loads(linea)
+                eventos.append(ev)
                 if ev.get("evento") == "solicitud":
                     resumen["instruccion"] = ev.get("datos", {}).get("instruccion")
                 if ev.get("evento") == "resultado":
-                    datos = ev.get("datos", {})
-                    resumen["respuesta"] = datos.get("respuesta")
-                    resumen["errores"] = datos.get("errores", [])
-                    resumen["ok"] = not datos.get("errores")
+                    resumen["respuesta"] = ev.get("datos", {}).get("respuesta")
         except Exception:
             pass
+        estado, ok, errores = _resumen_eventos(eventos)
+        resumen["estado"] = estado
+        resumen["ok"] = ok
+        resumen["errores"] = errores
         items.append(resumen)
     return items
 
@@ -113,12 +148,30 @@ def _ejecutar_grafo(sesion_id: str, entrada: Any, config: dict[str, Any]) -> Non
         with LOCK:
             SESIONES_WEB[sesion_id]["status"] = "done"
             SESIONES_WEB[sesion_id]["last"] = salida
+        respuesta = salida.get("respuesta", "Operación finalizada sin respuesta.")
+        errores = [str(e) for e in (salida.get("errores") or [])]
+        ejecucion = salida.get("ejecucion") or {}
+        verificacion = salida.get("verificacion") or {}
+        if ejecucion.get("cancelado"):
+            estado = "cancelada"
+        elif (
+            errores
+            or ejecucion.get("ok") is False
+            or verificacion.get("ok") is False
+            or str(respuesta).startswith("No se ejecutó el cambio")
+        ):
+            estado = "error"
+            if not errores and str(respuesta).startswith("No se ejecutó el cambio"):
+                errores = [respuesta]
+        else:
+            estado = "ok"
         _emitir(
             sesion_id,
             "final",
             {
-                "respuesta": salida.get("respuesta", "Operación finalizada sin respuesta."),
-                "errores": salida.get("errores", []),
+                "estado": estado,
+                "respuesta": respuesta,
+                "errores": errores,
                 "verificacion": salida.get("verificacion"),
                 "registro": str(controlador.registro.ruta),
                 "sesion_registro": controlador.sesion_id,
@@ -144,6 +197,12 @@ def _ejecutar_grafo(sesion_id: str, entrada: Any, config: dict[str, Any]) -> Non
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    """Sonda liviana para monitores locales; no toca la red ni el registro."""
+    return {"ok": True, "servicio": "netagent-ops-ui"}
 
 
 @app.get("/api/sessions")

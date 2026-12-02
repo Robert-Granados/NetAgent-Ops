@@ -534,6 +534,7 @@ def construir_grafo(
             if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada["nombre"], motivo=str(error))
             return {
                 "ejecucion": {"ok": False, "errores": [str(error)]},
+                "errores": [str(error)],
                 "respuesta": f"No se ejecutó el cambio: {error}",
             }
         registro.evento(
@@ -571,6 +572,7 @@ def construir_grafo(
             if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=nombre, motivo=str(error))
             return {
                 "verificacion": {"ok": False, "errores": [str(error)]},
+                "errores": [f"La verificación falló: {error}"],
                 "respuesta": f"El cambio se ejecutó, pero la verificación falló: {error}",
             }
         registro.evento(
@@ -620,6 +622,10 @@ def construir_grafo(
         if not exito:
             return {
                 "verificacion": salida,
+                "errores": [
+                    "La lectura posterior no confirmó el estado esperado; "
+                    "se requiere verificación manual."
+                ],
                 "respuesta": (
                     "La lectura posterior no confirmó el estado esperado. "
                     "Informe estado incierto y verifique manualmente antes de reintentar."

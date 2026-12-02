@@ -1,0 +1,2 @@
+{"ts": "2026-12-02T22:15:06.276763+00:00", "sesion_id": "20261202T221506Z-a9f5d1653bd0", "evento": "sesion_iniciada", "datos": {"operador": "seidy", "solicitud_id": "a9f5d1653bd0", "modelo": "qwen3:8b"}}
+{"ts": "2026-12-02T22:18:06.397394+00:00", "sesion_id": "20261202T221506Z-a9f5d1653bd0", "evento": "resultado", "datos": {"respuesta": "No pude interpretar la instrucción; no se ejecutó ninguna herramienta.", "errores": ["Fallo del modelo: No se pudo contactar Ollama en http://127.0.0.1:11434: timed out"], "verificacion": null}}
