@@ -79,6 +79,7 @@ class Controlador:
         *,
         timeout: int = 120,
         directorio_registros: Path = SESIONES,
+        observador: Any = None,
     ) -> None:
         cargar_entorno()
         if not os.getenv("NETAGENT_SSH_PASSWORD"):
@@ -95,12 +96,22 @@ class Controlador:
         self.llm = ClienteOllama(modelo=modelo)
         self.aprobaciones = GestorAprobaciones()
         self.gateway = Gateway(self.aprobaciones, timeout=timeout)
+        self.observador = observador
         self.registro.evento(
             "sesion_iniciada",
             operador=self.operador,
             solicitud_id=self.solicitud_id,
             modelo=self.llm.modelo,
         )
+
+    def emitir(self, tipo: str, **datos: Any) -> None:
+        """Notifica a un observador opcional (UI web). Nunca altera la lógica."""
+        obs = getattr(self, "observador", None)
+        if callable(obs):
+            try:
+                obs(tipo, _redactar(datos))
+            except Exception:
+                pass
 
     def mostrar_propuesta(self, propuesta: dict[str, Any]) -> None:
         print("\n=== PROPUESTA DE CAMBIO (requiere aprobación) ===", file=sys.stdout)

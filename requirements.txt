@@ -43,3 +43,8 @@ textfsm==2.1.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 xxhash==4.1.0
+annotated-doc==0.0.7
+click==8.5.1
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn==0.55.0

@@ -128,6 +128,7 @@ def construir_grafo(
             operador=controlador.operador,
             modelo=llm.modelo,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_inicio", herramienta=llamada.nombre, argumentos=args)
         try:
             salida = gateway.ejecutar(
                 llamada.nombre,
@@ -137,6 +138,7 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=llamada.nombre, motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada.nombre, motivo=str(error))
             return {
                 "mensajes": mensajes,
                 "errores": [str(error)],
@@ -150,6 +152,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_ok", herramienta=llamada.nombre, argumentos=args, salida=salida, duracion_ms=gateway.duracion_ms)
         return {
             "mensajes": mensajes
             + [
@@ -238,6 +241,7 @@ def construir_grafo(
             operador=controlador.operador,
             modelo=llm.modelo,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_inicio", herramienta=llamada.nombre, argumentos=args)
         try:
             salida = gateway.ejecutar(
                 llamada.nombre,
@@ -247,6 +251,7 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=llamada.nombre, motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada.nombre, motivo=str(error))
             return {"errores": [str(error)]}
         registro.evento(
             "lectura_previa",
@@ -255,6 +260,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_ok", herramienta=llamada.nombre, argumentos=args, salida=salida, duracion_ms=gateway.duracion_ms)
         return {
             "mensajes": mensajes
             + [
@@ -482,6 +488,7 @@ def construir_grafo(
         propuesta["motivo"] = motivo
         propuesta["resumen_lectura"] = resumen
         registro.evento("propuesta", propuesta=propuesta)
+        if hasattr(controlador, "emitir"): controlador.emitir("propuesta", propuesta=propuesta)
         return {
             "llamada_cambio": {"nombre": llamada.nombre, "argumentos": args},
             "lectura_previa": lectura,
@@ -503,13 +510,16 @@ def construir_grafo(
             aprobacion_id=propuesta.get("aprobacion_id"),
             operador=controlador.operador,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("aprobacion", aprobado=bool(decision.get("aprobado")), aprobacion_id=propuesta.get("aprobacion_id"))
         if not decision.get("aprobado"):
+            if hasattr(controlador, "emitir"): controlador.emitir("cancelado", respuesta="El operador no aprobó el cambio.")
             return {
                 "ejecucion": {"ok": False, "cancelado": True},
                 "respuesta": "El operador no aprobó el cambio. No se escribió en el equipo.",
             }
 
         llamada = state["llamada_cambio"]
+        if hasattr(controlador, "emitir"): controlador.emitir("ejecucion_inicio", herramienta=llamada["nombre"], argumentos=llamada["argumentos"])
         try:
             salida = gateway.ejecutar(
                 llamada["nombre"],
@@ -521,6 +531,7 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=llamada["nombre"], motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada["nombre"], motivo=str(error))
             return {
                 "ejecucion": {"ok": False, "errores": [str(error)]},
                 "respuesta": f"No se ejecutó el cambio: {error}",
@@ -532,6 +543,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("ejecucion_ok", herramienta=llamada["nombre"], salida=salida, duracion_ms=gateway.duracion_ms)
         return {"ejecucion": salida}
 
     def verificar(state: EstadoAgente) -> dict[str, Any]:
@@ -546,6 +558,7 @@ def construir_grafo(
                 "targets": cambio["argumentos"]["targets"],
                 "vlan_id": cambio["argumentos"]["vlan_id"],
             }
+        if hasattr(controlador, "emitir"): controlador.emitir("verificacion_inicio", herramienta=nombre, argumentos=args)
         try:
             salida = gateway.ejecutar(
                 nombre,
@@ -555,6 +568,7 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=nombre, motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=nombre, motivo=str(error))
             return {
                 "verificacion": {"ok": False, "errores": [str(error)]},
                 "respuesta": f"El cambio se ejecutó, pero la verificación falló: {error}",
@@ -566,6 +580,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("verificacion_ok", herramienta=nombre, salida=salida, duracion_ms=gateway.duracion_ms)
 
         argumentos = cambio["argumentos"]
         if cambio["nombre"] == "configurar_ruta_estatica":
@@ -637,6 +652,7 @@ def construir_grafo(
             errores=state.get("errores", []),
             verificacion=state.get("verificacion"),
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("resultado", respuesta=texto, errores=state.get("errores", []), verificacion=state.get("verificacion"))
         return {"respuesta": texto}
 
     grafo = StateGraph(EstadoAgente)
