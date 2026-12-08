@@ -16,7 +16,7 @@ from typing import Any
 
 from . import validaciones as val
 from .aprobaciones import GestorAprobaciones
-from .catalogo import ACL_PC1, PC1_IP, RUTAS_AUTORIZADAS, Herramienta
+from .catalogo import ACL_PC1, RUTAS_AUTORIZADAS, Herramienta
 
 RAIZ = Path(__file__).resolve().parents[1]
 
@@ -78,7 +78,12 @@ class Gateway:
             from .ejecutar_playbook import ejecutar_playbook
 
             salida = ejecutar_playbook(
-                objetivo, nombre, args, raiz=self.raiz, timeout=self.timeout
+                objetivo,
+                nombre,
+                args,
+                raiz=self.raiz,
+                timeout=self.timeout,
+                preestado=preestado,
             )
         else:
             raise ErrorEjecucion(f"Ejecutor no soportado: {ficha.ejecutor!r}.")
@@ -138,10 +143,13 @@ class Gateway:
         elif nombre in ("permitir_internet_pc1", "bloquear_internet_pc1"):
             if preestado.get("equipo") != args["equipo"]:
                 raise ErrorEjecucion("La lectura previa corresponde a otro router.")
-            acl = preestado.get("acl_pc1") or {}
-            if acl.get("nombre") != ACL_PC1 or acl.get("host") != PC1_IP:
+            acls = preestado.get("acls") or {}
+            acl = acls.get(args["host"])
+            if not isinstance(acl, dict):
+                acl = preestado.get("acl_pc1") or {}
+            if acl.get("nombre") != ACL_PC1 or acl.get("host") != args["host"]:
                 raise ErrorEjecucion(
-                    "La lectura previa no incluye la ACL de PC1 de r2."
+                    "La lectura previa no incluye la ACL del host solicitado en r2."
                 )
             if acl.get("ace") == "indeterminado":
                 raise ErrorEjecucion(

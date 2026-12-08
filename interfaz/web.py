@@ -23,7 +23,12 @@ from agente.grafo import construir_grafo
 RAIZ = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="NetAgent-Ops UI", docs_url=None, redoc_url=None)
+app = FastAPI(
+    title="NetAgent-Ops UI",
+    docs_url=None,
+    redoc_url=None,
+    telemetry={"tracing": False, "metrics": False, "logs": False},
+)
 SESIONES_WEB: dict[str, dict[str, Any]] = {}
 LOCK = threading.Lock()
 

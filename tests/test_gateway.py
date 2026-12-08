@@ -231,3 +231,34 @@ def test_fallo_de_red_se_devuelve_como_ok_false(monkeypatch):
     )
     assert resultado["ok"] is False
     assert resultado["errores"]
+
+
+def test_acl_compartida_conserva_el_estado_de_los_demas_hosts():
+    from agente.catalogo import HOSTS_AUTORIZADOS
+    from agente.ejecutar_playbook import _construir_aces
+
+    preestado = {
+        "ok": True,
+        "acls": {
+            host: {"ace": "permit", "internet_permitido": True}
+            for host in HOSTS_AUTORIZADOS
+        },
+    }
+    preestado["acls"]["192.168.10.10"] = {
+        "ace": "deny",
+        "internet_permitido": False,
+    }
+
+    aces = _construir_aces("bloquear_internet_pc1", "192.168.20.10", preestado)
+    grants = {
+        ace["source"]["host"]: ace["grant"]
+        for ace in aces
+        if "host" in ace["source"]
+    }
+    assert grants == {
+        "192.168.10.10": "deny",
+        "192.168.20.10": "deny",
+        "192.168.30.10": "permit",
+    }
+    assert aces[-1]["sequence"] == 100
+    assert aces[-1]["grant"] == "permit"

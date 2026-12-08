@@ -41,6 +41,21 @@ class ClienteOllama:
             base_url or os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
         ).rstrip("/")
         self.timeout = timeout
+        # Con qwen3 (4b incluido) desactivar el razonamiento NO lo elimina: el
+        # modelo lo escribe como `content` normal, consume el presupuesto de
+        # tokens y termina mostrándose al operador. Se deja activo para que
+        # Ollama lo separe en `message.thinking`.
+        self.think = os.getenv("OLLAMA_THINK", "true").strip().lower() in {
+            "1",
+            "true",
+            "si",
+            "sí",
+            "yes",
+        }
+        try:
+            self.num_predict = max(1, int(os.getenv("OLLAMA_NUM_PREDICT", "2048")))
+        except ValueError:
+            self.num_predict = 2048
 
     def chat(
         self,
@@ -52,11 +67,15 @@ class ClienteOllama:
             "model": self.modelo,
             "messages": mensajes,
             "stream": False,
+            "think": self.think,
         }
         if herramientas:
             cuerpo["tools"] = herramientas
-        if opciones:
-            cuerpo["options"] = opciones
+        cuerpo["options"] = {
+            "temperature": 0,
+            "num_predict": self.num_predict,
+            **(opciones or {}),
+        }
 
         peticion = urllib.request.Request(
             f"{self.base_url}/api/chat",
@@ -140,14 +159,55 @@ class ClienteOllama:
 
     @staticmethod
     def texto(respuesta: dict[str, Any]) -> str:
+        """Devuelve el texto final, o "" si no es una respuesta publicable.
+
+        Se descarta el contenido cuando la generación se cortó por límite de
+        tokens (`done_reason == "length"`) o cuando está en inglés: en ambos
+        casos lo que hay es el razonamiento interno del modelo, no una
+        respuesta para el operador. El nodo que lo consume aplica entonces su
+        propio mensaje en español.
+        """
         mensaje = respuesta.get("message") or {}
         contenido = mensaje.get("content")
-        if isinstance(contenido, str):
-            return contenido.strip()
         if isinstance(contenido, list):
-            return " ".join(
+            contenido = " ".join(
                 str(parte.get("text", ""))
                 for parte in contenido
                 if isinstance(parte, dict)
-            ).strip()
-        return ""
+            )
+        if not isinstance(contenido, str):
+            return ""
+        texto = contenido.strip()
+        if not texto:
+            return ""
+        if respuesta.get("done_reason") == "length":
+            return ""
+        if _es_razonamiento_en_ingles(texto):
+            return ""
+        return texto
+
+
+_PALABRAS_INGLESAS = frozenset(
+    "the a an and to of is are that this it i we you for with in on be can "
+    "should need let let's okay wait now here also user tool tools call calls "
+    "function functions parameters response so but not what if then there".split()
+)
+_PALABRAS_ESPANOLAS = frozenset(
+    "que de la el los las un una no se en por para con del es ya al lo como "
+    "más sin sobre está ruta equipo cambio lectura estado".split()
+)
+
+
+def _es_razonamiento_en_ingles(texto: str) -> bool:
+    """Heurística conservadora: el modelo debía responder en español."""
+    palabras = [
+        "".join(c for c in palabra.lower() if c.isalpha())
+        for palabra in texto.split()
+    ]
+    palabras = [palabra for palabra in palabras if palabra]
+    if len(palabras) < 6:
+        return False
+    if any(palabra in _PALABRAS_ESPANOLAS for palabra in palabras):
+        return False
+    inglesas = sum(1 for palabra in palabras if palabra in _PALABRAS_INGLESAS)
+    return inglesas / len(palabras) >= 0.2

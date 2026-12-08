@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from herramientas.estado_router import analizar_acl_pc1
+from herramientas.estado_router import analizar_acl_pc1, analizar_acls_hosts
 
 GRUPO_APLICADO = " ip access-group NETAGENT_PC1 out"
 GRUPO_AUSENTE = ""
@@ -88,3 +88,21 @@ Extended IP access list NETAGENT_PC1
     assert acl["regla_pc1"] is None
     assert acl["ace"] is None
     assert acl["internet_permitido"] is False
+
+
+def test_acl_compartida_reporta_el_estado_de_cada_host() -> None:
+    reglas = """
+Extended IP access list NETAGENT_PC1
+    10 deny ip host 192.168.10.10 any (12 matches)
+    20 permit ip host 192.168.20.10 any
+    30 deny ip host 192.168.30.10 any
+    100 permit ip any any
+"""
+    acls = analizar_acls_hosts(reglas, GRUPO_APLICADO)
+
+    assert acls["192.168.10.10"]["alias"] == "PC1"
+    assert acls["192.168.10.10"]["internet_permitido"] is False
+    assert acls["192.168.20.10"]["alias"] == "PC-ADMIN"
+    assert acls["192.168.20.10"]["internet_permitido"] is True
+    assert acls["192.168.30.10"]["alias"] == "PC-SRV30"
+    assert acls["192.168.30.10"]["internet_permitido"] is False
