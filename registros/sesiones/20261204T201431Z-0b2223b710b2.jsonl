@@ -1,0 +1,3 @@
+{"ts": "2026-12-04T20:14:31.360004+00:00", "sesion_id": "20261204T201431Z-0b2223b710b2", "evento": "sesion_iniciada", "datos": {"operador": "seidy", "solicitud_id": "0b2223b710b2", "modelo": "qwen3:8b"}}
+{"ts": "2026-12-04T20:14:31.384134+00:00", "sesion_id": "20261204T201431Z-0b2223b710b2", "evento": "resultado", "datos": {"respuesta": "No pude interpretar la instrucción; no se ejecutó ninguna herramienta.", "errores": ["Fallo del modelo: Ollama devolvió HTTP 404: {\"error\":\"model 'qwen3:8b' not found\"}"], "verificacion": null}}
+{"ts": "2026-12-04T20:14:31.384922+00:00", "sesion_id": "20261204T201431Z-0b2223b710b2", "evento": "sesion_cerrada", "datos": {"solicitud_id": "0b2223b710b2"}}
