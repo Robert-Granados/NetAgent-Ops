@@ -1,14 +1,13 @@
 ---
-# T6 · bloquear_internet_pc1 · ACL nombrada en r2, idempotente y verificada.
-# La segunda ACE `permit ip any any` evita que el bloqueo de PC1 afecte a
-# las demás VLAN. Solo vuelve al modelo el JSON final de `resultado_path`.
-- name: T6 · validar los parámetros de la ACL de PC1
+# T6 · bloquear_internet_pc1 · ACL compartida NETAGENT_PC1 en r2.
+# La ACE `permit ip any any` final evita que el bloqueo de un host afecte a
+# las demás VLAN. El adaptador conserva las reglas de los otros hosts.
+- name: T6 · validar los parámetros de la ACL de hosts
   hosts: routers_ios
   gather_facts: false
   vars:
     regla: deny
-    ace_pc1: "deny ip host {{ host }} any"
-    ace_contrario: "permit ip host {{ host }} any"
+    ace_contrario: "{{ ('deny' if regla == 'permit' else 'permit') }} ip host {{ host }} any"
   tasks:
     - name: Rechazar cualquier parámetro fuera del catálogo
       ansible.builtin.assert:
@@ -16,10 +15,14 @@
           - equipo is defined
           - host is defined
           - acl is defined
+          - aces is defined
+          - secuencia_objetivo is defined
+          - catch_all_seq is defined
           - inventory_hostname == equipo
           - equipo == 'r2'
-          - host == '192.168.10.10'
+          - host in hosts_autorizados
           - acl == 'NETAGENT_PC1'
+          - aces | length == (hosts_autorizados | length) + 1
         fail_msg: "Parámetros fuera del catálogo: no se aplica ninguna ACL."
 
     - name: Descubrir la interfaz WAN de r2 (enlace 10.1.1.0/30)
@@ -51,26 +54,14 @@
             or (acl in grupo_previo.stdout[0])
         fail_msg: "Ya hay otra ACL aplicada en {{ wan_if }}; se requiere revisión manual."
 
-    - name: Aplicar la ACL nombrada con la regla aprobada
+    - name: Aplicar la ACL compartida con todas las reglas
       cisco.ios.ios_acls:
         config:
           - afi: ipv4
             acls:
               - name: "{{ acl }}"
                 acl_type: extended
-                aces:
-                  - grant: "{{ regla }}"
-                    protocol: ip
-                    source:
-                      host: "{{ host }}"
-                    destination:
-                      any: true
-                  - grant: permit
-                    protocol: ip
-                    source:
-                      any: true
-                    destination:
-                      any: true
+                aces: "{{ aces }}"
         state: replaced
       register: acl_cambio
       ignore_errors: true
@@ -88,22 +79,40 @@
       register: guardado
       ignore_errors: true
 
-    - name: Volver a leer la ACL y su aplicación
+    - name: Volver a leer la ACL, su aplicación y la configuración guardada
       cisco.ios.ios_command:
         commands:
           - "show ip access-lists {{ acl }}"
           - "show running-config interface {{ wan_if }} | include ip access-group"
+          - "show startup-config | section ip access-list extended {{ acl }}"
       register: verificacion
       ignore_errors: true
 
     - name: Normalizar la postverificación
+      vars:
+        acl_leida: "{{ (verificacion.stdout | default([]))[0] | default('', true) }}"
+        aplicacion: "{{ (verificacion.stdout | default([]))[1] | default('', true) }}"
+        guardada: "{{ (verificacion.stdout | default([]))[2] | default('', true) }}"
+        regla_esperada: "{{ secuencia_objetivo }} {{ regla }} ip host {{ host }} any"
+        catch_all: "{{ catch_all_seq }} permit ip any any"
+        # `show startup-config` no imprime las secuencias; se compara el texto
+        # normalizado de las reglas guardadas.
+        regla_guardada: "{{ regla }} ip host {{ host }} any"
+        catch_all_guardada: "permit ip any any"
+        guardada_norm: "{{ guardada.split() | join(' ') }}"
       ansible.builtin.set_fact:
-        regla_visible: "{{ ace_pc1 in verificacion.stdout[0] }}"
-        regla_contraria: "{{ ace_contrario in verificacion.stdout[0] }}"
-        acl_aplicada: "{{ acl in verificacion.stdout[1] }}"
-        verificada: "{{ ace_pc1 in verificacion.stdout[0]
-                        and ace_contrario not in verificacion.stdout[0]
-                        and acl in verificacion.stdout[1] }}"
+        regla_visible: "{{ regla_esperada in acl_leida }}"
+        catch_all_visible: "{{ catch_all in acl_leida }}"
+        regla_contraria: "{{ ace_contrario in acl_leida }}"
+        acl_aplicada: "{{ acl in aplicacion }}"
+        regla_persistida: "{{ regla_guardada in guardada_norm
+                             and catch_all_guardada in guardada_norm }}"
+        verificada: "{{ regla_esperada in acl_leida
+                        and catch_all in acl_leida
+                        and ace_contrario not in acl_leida
+                        and acl in aplicacion
+                        and regla_guardada in guardada_norm
+                        and catch_all_guardada in guardada_norm }}"
         hubo_cambio: "{{ (acl_cambio.changed | default(false))
                          or (grupo_cambio.changed | default(false)) }}"
 
@@ -118,8 +127,10 @@
           'equipo': equipo,
           'acl': acl,
           'host': host,
+          'alias': alias_host,
           'changed': hubo_cambio,
           'verificada': verificada,
+          'persistida': regla_persistida,
           'results': [{
             'equipo': equipo,
             'ok': verificada,

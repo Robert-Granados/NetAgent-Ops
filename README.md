@@ -2,15 +2,21 @@
 
 Agente local que interpreta instrucciones en lenguaje natural y actúa sobre la red
 **solo** mediante un catálogo cerrado de seis herramientas: T1–T4 del Proyecto 1 y
-T5/T6 como extensión para permitir o bloquear el acceso a Internet de PC1 en r2.
+T5/T6 como extensión para permitir o bloquear el acceso a Internet de los hosts
+gestionados (PC1, PC-ADMIN y PC-SRV30) en r2.
 Modelo local con Ollama + orquestación LangGraph + host de control Linux.
+
+Se puede operar de **dos formas equivalentes**: la **CLI** de Python y una
+**interfaz web local** (FastAPI) que conserva la aprobación humana, la validación
+del gateway y el registro JSONL. Ambas usan el mismo grafo y el mismo catálogo.
 
 ## Estado actual
 
 Implementación completa de las seis herramientas y de la cadena del agente,
 validada con equipos reales (r1, r2, sw1, sw2), incluidos el caso combinado
-T3 → T1 → T2 → T1 del P1 §4.3 y los casos T1 → T5/T6 → T1 de la ACL de PC1.
-**37 pruebas** automatizadas pasan.
+T3 → T1 → T2 → T1 del P1 §4.3 y los casos T1 → T5/T6 → T1 de la ACL compartida
+de hosts. **47 pruebas** automatizadas pasan. Además de la CLI, hay una interfaz web local
+para escribir los pedidos y aprobar cambios con botones.
 
 | Capa / archivo | Contenido |
 |---|---|
@@ -22,20 +28,18 @@ T3 → T1 → T2 → T1 del P1 §4.3 y los casos T1 → T5/T6 → T1 de la ACL d
 | `agente/controlador.py` | entorno, credenciales, interacción humana y auditoría JSONL |
 | `agente/grafo.py` | `interrupt()` de LangGraph: lectura (o T3 + T1 en el caso combinado) → propuesta → aprobación → cambio → verificación |
 | `agente/main.py` | CLI; reanuda con `Command(resume=...)` y el mismo `thread_id` |
+| `interfaz/web.py` | interfaz web local (FastAPI): consola, sesiones, actividad SSE y aprobación por botones |
+| `interfaz/static/index.html` | UI sin build: pedidos, tarjetas de aprobación y panel de sesiones |
 | `agente/ejecutar_playbook.py` | adaptador T3–T6: `-e` con JSON, `--limit`, sin salida cruda |
-| `herramientas/estado_router.py` | T1 · lectura de interfaces, ruta por defecto y estado de la ACL de PC1 en r2 (SSH/Netmiko) |
+| `herramientas/estado_router.py` | T1 · lectura de interfaces, ruta por defecto y estado de la ACL compartida de hosts en r2 (SSH/Netmiko) |
 | `herramientas/configurar_ruta.py` | T2 · lógica extraíble + CLI manual con `SI` (r1 y r2) |
 | `herramientas/rutas_laboratorio.sh` | rutas persistentes hacia GNS3 (descubre el GW por DHCP) |
 | `configuracion/netagent-rutas.{service,timer}` | reaplicación cada minuto y en cada arranque |
 | `ansible/playbooks/leer_vlans.yml` | T3 · prelectura de VLAN por switch y agregado en un JSON |
 | `ansible/playbooks/crear_vlan.yml` | T4 · prelectura → validación → creación → verificación |
-| `ansible/playbooks/permitir_internet_pc1.yml` | T5 · ACL `NETAGENT_PC1` en r2 (`permit ip host 192.168.10.10 any`), idempotente y verificada |
-| `ansible/playbooks/bloquear_internet_pc1.yml` | T6 · ACL `NETAGENT_PC1` en r2 (`deny ip host 192.168.10.10 any` + `permit ip any any`), idempotente y verificada |
+| `ansible/playbooks/permitir_internet_pc1.yml` | T5 · ACL compartida `NETAGENT_PC1` en r2: permite el host pedido y conserva el estado de los demás, idempotente y verificada |
+| `ansible/playbooks/bloquear_internet_pc1.yml` | T6 · ACL compartida `NETAGENT_PC1` en r2: bloquea el host pedido y conserva el estado de los demás, idempotente y verificada |
 
-Los cinco casos y sus repeticiones de idempotencia ya fueron ensayados con equipos
-reales. El informe final en PDF y el ZIP de entrega están en
-`P2_Final_Grupo5.zip` (estructura `P2_Final_Grupo5/`). El ZIP de avance con un
-caso completo queda en `P2_Avance_Grupo5.zip`.
 
 ## Red del laboratorio y rutas desde el host
 
@@ -63,6 +67,37 @@ systemctl is-active netagent-rutas.timer
 
 El script usa `ip route replace` (idempotente) y toma el siguiente salto del
 archivo de DHCP de libvirt, así que no se rompe si la IP del GW cambia.
+
+### VLANs y hosts de prueba
+
+Propósito de cada VLAN según el P1 §5.4. Los switches del proyecto son IOU y sus
+puertos se llaman `Ethernet0/x`; el P1 los rotula como `Gi0/x`.
+
+| VLAN | Nombre | Red | Propósito | Gateway en r2 |
+|---|---|---|---|---|
+| 10 | USUARIOS | `192.168.10.0/24` | Hosts de usuario | `192.168.10.1` (`Fa0/1.10`) |
+| 20 | ADMINISTRATIVO | `192.168.20.0/24` | Segmento administrativo | `192.168.20.1` (`Fa0/1.20`) |
+| 30 | SERVIDORES | `192.168.30.0/24` | VLAN de demostración que crea el agente (caso 4.2) | `192.168.30.1` (`Fa0/1.30`) |
+| 99 | GESTION | `192.168.99.0/24` | Gestión SSH de switches y host de control | `192.168.99.1` (`Fa0/1.99`) |
+
+Hosts conectados o previstos (VPCS estáticos; no tienen SSH, pero T5/T6 los
+admite como destino de la ACL por su IP):
+
+| Host | Switch / puerto | VLAN | IP / gateway |
+|---|---|---|---|
+| PC1 (existente) | SW2 `Ethernet0/2` (access) | 10 | `192.168.10.10/24` / `192.168.10.1` |
+| PC-ADMIN | SW1 `Ethernet0/2` (access) | 20 | `192.168.20.10/24` / `192.168.20.1` |
+| PC-SRV30 | SW2 `Ethernet0/1` (access) | 30 | `192.168.30.10/24` / `192.168.30.1` |
+
+Los hosts adicionales sirven para el mínimo viable de demostración: permiten probar
+salida real por VLAN 20 y por VLAN 30 en el caso 4.3. No se agregan al inventario
+de Ansible; el catálogo del agente solo los admite como destino de T5/T6.
+
+**Orden importante:** la VLAN 30 debe estar ausente al inicio del caso 4.2. Si se
+conecta `PC-SRV30`, dejar su puerto en `shutdown` (o VLAN 1) hasta que el agente
+cree la VLAN 30; recién entonces configurar `switchport access vlan 30`. La ACL
+compartida `NETAGENT_PC1` mantiene una ACE por host; la regla final
+`permit ip any any` deja pasar a los hosts que no estén bloqueados.
 
 ### r2: configuración aplicada en consola
 
@@ -92,32 +127,40 @@ cerrado. Al generar las llaves cambió el host key de r2 (huella MD5
 `~/.ssh/known_hosts`; de otro modo T1 falla cerrado por `ssh_strict=True`.
 No pegar la contraseña en el chat ni en archivos versionados.
 
-### ACL de PC1 en r2
+### ACL compartida de hosts en r2
 
-PC1 es `192.168.10.10/24` en la VLAN 10 (gateway `192.168.10.1` en
-`FastEthernet0/1.10`). T5/T6 solo cambian la ACL nombrada `NETAGENT_PC1` en r2
-y la aplican en la salida WAN `FastEthernet0/0 out` (hacia R1/`10.1.1.1`).
-No tocan las otras VLAN ni los enlaces internos: la regla final
-`permit ip any any` evita que el bloqueo de PC1 afecte al resto de la red.
-El estado final del ensayo quedó en **bloqueado**:
+Los hosts gestionados son PC1 `192.168.10.10` (VLAN 10), PC-ADMIN
+`192.168.20.10` (VLAN 20) y PC-SRV30 `192.168.30.10` (VLAN 30), con gateways
+`192.168.10.1`, `192.168.20.1` y `192.168.30.1` en las subinterfaces de
+`FastEthernet0/1`. T5/T6 cambian **solo** la ACL nombrada `NETAGENT_PC1` en r2 y
+la aplican en la salida WAN `FastEthernet0/0 out` (hacia R1/`10.1.1.1`).
+
+Cisco admite un solo `ip access-group` por interfaz y sentido, así que la ACL es
+compartida. Cada host tiene una secuencia fija (PC1 10, PC-ADMIN 20, PC-SRV30 30)
+y la regla final `100 permit ip any any` cierra la lista. Al cambiar un host, el
+playbook reconstruye la ACL completa: modifica la ACE del host pedido y conserva
+la de los otros dos. No toca las VLAN ni los enlaces internos.
 
 ```text
 Extended IP access list NETAGENT_PC1
     10 deny ip host 192.168.10.10 any
-    20 permit ip any any
+    20 permit ip host 192.168.20.10 any
+    30 deny ip host 192.168.30.10 any
+    100 permit ip any any
 interface FastEthernet0/0
  ip access-group NETAGENT_PC1 out
 ```
 
-Para volver a permitirlo, pedir T5; el cambio es idempotente, por lo que
-repetir la misma instrucción no escribe dos veces.
+Para volver a permitir un host, pedir T5 indicando su IP; el cambio es
+idempotente y repetir la misma instrucción no escribe dos veces. Si la ACL tiene
+un estado indeterminado para algún host, el agente no propone el cambio.
 
 ## Instalación
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt   # incluye FastAPI/Uvicorn de la interfaz web
 .venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
 ollama serve                      # en otra terminal
 ollama pull qwen3:8b
@@ -126,6 +169,13 @@ ollama pull qwen3:8b
 Copiar `.env.example` a `.env` y completar las credenciales SSH en el host de
 control. `.env`, `.venv/` y `__pycache__/` están en `.gitignore`. Nunca pegar
 contraseñas en código, prompts, registros ni en el ZIP de entrega.
+
+Si el entorno virtual es anterior a la interfaz web, reinstalá las dependencias
+para que aparezcan `fastapi` y `uvicorn`:
+
+```bash
+.venv/bin/pip install -r requirements.txt
+```
 
 ## Replicar el proyecto paso a paso
 
@@ -186,8 +236,8 @@ contraseñas en código, prompts, registros ni en el ZIP de entrega.
    | 1 · r1 | `no ip route 0.0.0.0 0.0.0.0 10.0.0.1` |
    | 2 · switches | `no vlan 30` en sw1 y sw2 |
    | 3 · combinado | VLAN 30 `SERVIDORES` presente en ambos switches y r2 sin ruta por defecto |
-   | 4 · ACL permitir | r2 sin ACL `NETAGENT_PC1` o con la regla de bloqueo de PC1 |
-   | 5 · ACL bloquear | r2 con la regla de permiso de PC1 |
+   | 4 · ACL permitir | r2 con la ACE de bloqueo del host elegido |
+   | 5 · ACL bloquear | r2 con la regla de permiso del host elegido |
 
    Tras cada cambio manual: `copy running-config startup-config`.
 8. **Ejecutar la instrucción** en la CLI (sección siguiente) y escribir `SI`
@@ -197,43 +247,86 @@ contraseñas en código, prompts, registros ni en el ZIP de entrega.
 10. **Verificar** con `python -m pytest -q tests/` y leyendo
     `registros/sesiones/<fecha>-<id>.jsonl`.
 
-## Uso: cómo pedirle tareas al agente (y a Ollama)
+## Uso: cómo pedirle tareas al agente
 
-**No hay interfaz web ni chat.** La interfaz es la CLI de Python: uno escribe
-una instrucción en lenguaje natural y el agente elige qué herramienta del
-catálogo usar. Ollama **no ejecuta nada**: solo devuelve un JSON con el nombre
-de la herramienta y sus argumentos (`tool_calls`). La ejecución la hace
-`agente/gateway.py` con el script o playbook asociado, y solo después de tu
-aprobación.
+Hay **dos formas equivalentes**: la interfaz web local y la CLI. Las dos usan el
+mismo `Controlador`, el mismo grafo, el mismo `gateway.py` y la misma aprobación
+humana; solo cambia cómo se escribe el pedido y cómo se aprueba. Ollama **no
+ejecuta nada**: devuelve un JSON con el nombre de la herramienta y sus argumentos
+(`tool_calls`). La ejecución la hace el gateway con el script o playbook fijo del
+catálogo, y solo después de tu aprobación.
 
 ```text
-Vos -> CLI -> Ollama (elige herramienta) -> gateway (valida) -> T1..T6 -> verificación -> registro
+Vos -> UI o CLI -> Ollama (elige herramienta) -> gateway (valida)
+    -> T1..T6 -> verificación -> registro JSONL
 ```
 
-Instrucciones listas para copiar y pegar:
+### Interfaz web local
+
+Requisitos: Ollama corriendo y dependencias instaladas. La UI escucha **solo en
+`127.0.0.1:8000`**.
 
 ```bash
-.venv/bin/python -m agente.main --operador seidy "Revisá r1 y su ruta por defecto; si no la tiene, agregala vía 10.0.0.1"
-.venv/bin/python -m agente.main --operador seidy "Creá la VLAN 30 llamada SERVIDORES en sw1 y sw2"
-.venv/bin/python -m agente.main --operador seidy "La VLAN 30 está creada, pero el servidor no tiene salida. Revisá los switches y R2."
-.venv/bin/python -m agente.main --operador seidy "Dale acceso a Internet a PC1 en r2"
-.venv/bin/python -m agente.main --operador seidy "Bloqueá el acceso a Internet de PC1 en r2"
+ollama serve                      # en otra terminal
+ollama pull qwen3:8b
+source .venv/bin/activate
+.venv/bin/python -m interfaz.web
 ```
 
-| Lo que escribís | Lo que decide el modelo | Lo que corre después de `SI` |
-|---|---|---|
-| "Verificá la VLAN 30 en sw1 y sw2" | Solo T3 · lectura | `leer_vlans.yml`, sin cambio |
-| "Revisá r1 y su ruta…" | T1, luego T2 | `estado_router.py`, luego `configurar_ruta.py` |
-| "Creá la VLAN 30…" | T3, luego T4 | `leer_vlans.yml`, luego `crear_vlan.yml` |
-| "La VLAN 30 está creada… Revisá los switches y R2" | T3 + T1, luego T2 | lectura de VLANs, lectura de r2 y `configurar_ruta.py` |
-| "Dale acceso a Internet a PC1 en r2" | T1, luego T5 | `estado_router.py`, luego `permitir_internet_pc1.yml` |
-| "Bloqueá el acceso a Internet de PC1 en r2" | T1, luego T6 | `estado_router.py`, luego `bloquear_internet_pc1.yml` |
+Abrí <http://127.0.0.1:8000> en el navegador.
+
+| Zona de la UI | Para qué sirve |
+|---|---|
+| **Instrucción** + **Operador** + *Enviar* | Escribís el pedido en lenguaje natural y quién lo firma |
+| **Consola del agente** | Muestra la instrucción, la propuesta, la decisión y el resultado |
+| **Actividad** | Pasos en vivo: lectura, propuesta, aprobación, ejecución y verificación |
+| **Tarjeta de aprobación** | Botones *Aprobar cambio* / *Rechazar*: equivale a escribir `SI` en la CLI |
+| **Sesiones recientes** | Historial leído de `registros/sesiones/*.jsonl`; al abrir una sesión se ven sus eventos |
+
+La UI no saltea controles: valida por el gateway, exige aprobación para todo
+cambio y registra la sesión igual que la CLI. Si Ollama no está corriendo, el
+pedido falla cerrado y no se escribe en la red.
+
+### CLI
+
+```bash
+.venv/bin/python -m agente.main --operador seidy "Revisá el estado de r1 y su ruta por defecto"
+```
+
+Para los ejemplos siguientes definí el alias (opcional):
+
+```bash
+export AG=".venv/bin/python -m agente.main --operador seidy"
+```
+
+### Pedidos por acción (interfaz y CLI)
+
+En la interfaz, copiá el texto de la columna **Pedido** en el campo *Instrucción*
+y pulsá *Enviar*. En la CLI, ejecutá el comando de la columna **Comando**.
+
+| Acción | Pedido (UI o texto) | Comando CLI | Herramientas |
+|---|---|---|---|
+| Leer un router | Revisá el estado de r1 y su ruta por defecto | `$AG "Revisá el estado de r1 y su ruta por defecto"` | T1 (sin cambio) |
+| Leer otro router | Revisá el estado de r2 | `$AG "Revisá el estado de r2"` | T1 (sin cambio) |
+| Consultar una VLAN | Verificá la VLAN 30 en sw1 y sw2 | `$AG "Verificá la VLAN 30 en sw1 y sw2"` | T3 (sin cambio) |
+| Agregar ruta por defecto en r1 | Revisá r1 y su ruta por defecto; si no la tiene, agregala vía 10.0.0.1 | `$AG "Revisá r1 y su ruta por defecto; si no la tiene, agregala vía 10.0.0.1"` | T1 → T2 |
+| Agregar ruta por defecto en r2 | Revisá r2 y su ruta por defecto; si no la tiene, agregala vía 10.1.1.1 | `$AG "Revisá r2 y su ruta por defecto; si no la tiene, agregala vía 10.1.1.1"` | T1 → T2 |
+| Crear una VLAN | Creá la VLAN 30 llamada SERVIDORES en sw1 y sw2 | `$AG "Creá la VLAN 30 llamada SERVIDORES en sw1 y sw2"` | T3 → T4 |
+| Caso combinado (P1 §4.3) | La VLAN 30 está creada, pero el servidor no tiene salida. Revisá los switches y R2. | `$AG "La VLAN 30 está creada, pero el servidor no tiene salida. Revisá los switches y R2."` | T3 + T1 → T2 |
+| Permitir Internet a PC1 | Dale acceso a Internet a PC1 en r2 | `$AG "Dale acceso a Internet a PC1 en r2"` | T1 → T5 |
+| Bloquear Internet a PC1 | Bloqueá el acceso a Internet de PC1 en r2 | `$AG "Bloqueá el acceso a Internet de PC1 en r2"` | T1 → T6 |
+| Permitir Internet a PC-ADMIN | Dale acceso a Internet a PC-ADMIN en r2 | `$AG "Dale acceso a Internet a PC-ADMIN en r2"` | T1 → T5 |
+| Bloquear Internet a PC-SRV30 | Bloqueá el acceso a Internet de PC-SRV30 en r2 | `$AG "Bloqueá el acceso a Internet de PC-SRV30 en r2"` | T1 → T6 |
+
+Las filas con T2/T4/T5/T6 **escriben en la red** y piden aprobación. Si el
+estado deseado ya existe, el agente no propone cambio y lo explica.
 
 No hace falta nombrar la herramienta, pero sí conviene nombrar el alias
 (`r1`, `r2`, `sw1`, `sw2`) y el dato (VLAN 30, ruta vía `10.1.1.1`). Si la
 instrucción menciona switches **y** router, el agente hace las dos lecturas
-antes de proponer. Para la ACL de PC1 el host es fijo (`192.168.10.10`): no se
-pueden pedir otras IPs ni otros nombres de ACL. No funcionan pedidos como
+antes de proponer. Para la ACL de hosts el argumento validado es una de las tres
+IPs gestionadas (`192.168.10.10`, `192.168.20.10`, `192.168.30.10`); la instrucción
+puede nombrar el alias, pero no se pueden pedir otras IPs ni nombres de ACL. No funcionan pedidos como
 "ejecutá este playbook", IPs libres ni comandos arbitrarios: `validaciones.py`
 los rechaza antes de tocar la red.
 
@@ -264,8 +357,23 @@ $ printf 'SI\n' | .venv/bin/python -m agente.main --operador seidy "Bloqueá el 
 Cambio aplicado y verificado en r2: ACL NETAGENT_PC1 bloquea a PC1 (192.168.10.10).
 ```
 
-La aprobación la lee `Controlador.pedir_decision()`; acepta `SI`, `si`, `sí`,
-`S` o `yes`. Un `approved: true` escrito por el modelo no cuenta.
+En la CLI la aprobación la lee `Controlador.pedir_decision()`; acepta `SI`, `si`,
+`sí`, `S` o `yes`. En la interfaz son los botones *Aprobar cambio* / *Rechazar*,
+que envían `POST /api/approve/<sesión>`. Un `aprobado: true` escrito por el
+modelo no cuenta en ninguno de los dos casos.
+
+### API local (opcional)
+
+La interfaz expone una API mínima en `http://127.0.0.1:8000`. No es necesaria
+para la demo, pero sirve para integrar o verificar:
+
+| Método y ruta | Uso |
+|---|---|
+| `GET /api/sessions` | Lista las últimas sesiones registradas |
+| `GET /api/sessions/{id}` | Devuelve los eventos JSONL de una sesión |
+| `POST /api/chat` | `{"instruccion": "...", "operador": "..."}` inicia una sesión |
+| `GET /api/events/{id}` | Flujo SSE con la actividad en vivo |
+| `POST /api/approve/{id}` | `{"aprobado": true}` o `false` para decidir un cambio |
 
 ### Ver qué contesta Ollama (solo diagnóstico)
 
@@ -336,13 +444,18 @@ de la sesión.
 
 Flujo interno de cada sesión: el modelo propone una herramienta de LECTURA
 (T1/T3) → el gateway la valida y ejecuta → el modelo propone un CAMBIO (T2/T4/T5/T6)
-sobre ese JSON → **la CLI pide `SI`** → el gateway consume la aprobación,
-ejecuta y vuelve a leer para verificar. Cada sesión genera
+sobre ese JSON → **la UI o la CLI pide aprobación** → el gateway consume la
+aprobación, ejecuta y vuelve a leer para verificar. Cada sesión genera
 `registros/sesiones/<fecha>-<id>.jsonl` con `solicitud → lectura_previa →
 propuesta → aprobacion → ejecucion → verificacion → resultado`, con campos
-sensibles redactados.
+sensibles redactados. La misma sesión se ve en la UI desde *Sesiones recientes*.
 
-## Evidencia real (28/11/2026)
+## Evidencia real
+
+Los casos 1–5 se ejecutaron con equipos reales el 28/11/2026. La extensión
+multi-host de T5/T6 está cubierta por las pruebas automatizadas; la evidencia en
+vivo de PC-ADMIN y PC-SRV30 debe generarse con una sesión por host y guardarse en
+`registros/sesiones/`.
 
 - Modelo `qwen3:8b`, digest
   `500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41`.
@@ -372,9 +485,12 @@ sensibles redactados.
 - El intento `20261128T211452Z-7e40d4181c1b.jsonl` quedó registrado como fallo
   de autenticación de Ansible antes de corregir el inventario del grupo
   `routers_ios`; no se escribió en la red. Se conserva como auditoría.
-- 22 registros en total; ninguno contiene contraseñas ni claves. Los ensayos
-  del 24/11 (VLAN 40, primer caso de r2 y el intento fallido por doble
-  confirmación) se conservan como evidencia histórica de depuración.
+- Los registros de sesión en total no contienen contraseñas ni claves. Además de los
+  casos anteriores, se conservan los ensayos del 28/11 entre 22:17 y 22:45
+  (permitir/bloquear PC1) y la prueba de solo lectura hecha por la interfaz web
+  el 02/12 (`20261202T204331Z-2636249d72d3.jsonl`). Los ensayos del 24/11
+  (VLAN 40, primer caso de r2 y el intento fallido por doble confirmación) se
+  conservan como evidencia histórica de depuración.
 
 ## Pruebas
 
@@ -383,6 +499,10 @@ python -m pytest -q tests/
 python -m compileall -q agente herramientas
 ANSIBLE_CONFIG=ansible/ansible.cfg .venv/bin/ansible-playbook \
   -i ansible/inventory/hosts.yml --syntax-check ansible/playbooks/*.yml
+
+# humo de la interfaz local (no requiere tocar la red)
+.venv/bin/python -m interfaz.web &
+curl -fsS http://127.0.0.1:8000/api/sessions | head -c 200
 ```
 
 ## Notas de diseño
@@ -395,8 +515,14 @@ ANSIBLE_CONFIG=ansible/ansible.cfg .venv/bin/ansible-playbook \
 - Ansible solo devuelve al modelo el JSON escrito en `resultado_path`; la salida
   cruda del playbook queda fuera del prompt.
 - T5/T6 son una extensión del catálogo de cuatro herramientas del P1: agregan
-  dos playbooks y reutilizan T1 como verificación con el campo opcional `acl_pc1`.
-  El host y el nombre de la ACL son constantes, no los elige el modelo.
+  dos playbooks y reutilizan T1 como verificación. El host sale de un enum fijo
+  (`192.168.10.10`, `192.168.20.10`, `192.168.30.10`) y la ACL es siempre
+  `NETAGENT_PC1`; el modelo no elige IPs libres ni nombres de ACL. T1 devuelve
+  `acls` por host y mantiene `acl_pc1` por compatibilidad.
+- La interfaz web no es una segunda vía de ejecución: instancia el mismo
+  `Controlador` y `construir_grafo()`, emite la actividad por SSE y reanuda con
+  `Command(resume=...)` después de la aprobación. Escucha en `127.0.0.1:8000`
+  y no agrega autenticación de red: no la expongas en `0.0.0.0`.
 - Si `qwen3:8b` contesta en prosa en vez de `tool_calls`, el cliente hace un
   solo reintento pidiendo la llamada estructurada; la validación local sigue
   siendo la que autoriza o rechaza la operación.

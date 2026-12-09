@@ -7,6 +7,7 @@ from typing import Any
 from langgraph.types import Command
 
 from agente.aprobaciones import GestorAprobaciones
+from agente.catalogo import HOSTS_AUTORIZADOS
 from agente.grafo import construir_grafo
 from agente.llm import LlamadaHerramienta
 
@@ -70,14 +71,28 @@ class RegistroFalso:
 
 
 class GatewayFalso:
-    def __init__(self, permitido: bool) -> None:
+    def __init__(self, permitido: bool, host: str = "192.168.10.10") -> None:
         self.duracion_ms = 4
-        self.inicial = permitido
-        self.actual = permitido
+        self.host = host
+        self.estados = {h: True for h in HOSTS_AUTORIZADOS}
+        self.estados[host] = permitido
         self.cambios = 0
 
+    def _acls(self) -> dict[str, Any]:
+        return {
+            h: {
+                "nombre": "NETAGENT_PC1",
+                "host": h,
+                "alias": HOSTS_AUTORIZADOS[h]["alias"],
+                "ace": "permit" if self.estados[h] else "deny",
+                "aplicada": True,
+                "internet_permitido": self.estados[h],
+            }
+            for h in HOSTS_AUTORIZADOS
+        }
+
     def estado_router(self) -> dict[str, Any]:
-        ace = "permit" if self.actual else "deny"
+        acls = self._acls()
         return {
             "ok": True,
             "equipo": "r2",
@@ -92,13 +107,8 @@ class GatewayFalso:
                 },
             ],
             "ruta_por_defecto": "10.1.1.1",
-            "acl_pc1": {
-                "nombre": "NETAGENT_PC1",
-                "host": "192.168.10.10",
-                "ace": ace,
-                "aplicada": True,
-                "internet_permitido": self.actual,
-            },
+            "acl_pc1": acls["192.168.10.10"],
+            "acls": acls,
             "errores": [],
         }
 
@@ -106,13 +116,15 @@ class GatewayFalso:
         if nombre == "leer_estado_router":
             return self.estado_router()
         self.cambios += 1
-        self.actual = nombre == "permitir_internet_pc1"
+        host = argumentos["host"]
+        self.estados[host] = nombre == "permitir_internet_pc1"
         return {
             "ok": True,
             "operation": nombre,
             "equipo": "r2",
             "acl": "NETAGENT_PC1",
-            "host": "192.168.10.10",
+            "host": host,
+            "acls": self._acls(),
             "changed": True,
             "verificada": True,
             "results": [
@@ -123,13 +135,19 @@ class GatewayFalso:
 
 
 class ControladorFalso:
-    def __init__(self, *llamadas: LlamadaHerramienta, permitido: bool = False, llm=None) -> None:
+    def __init__(
+        self,
+        *llamadas: LlamadaHerramienta,
+        permitido: bool = False,
+        llm=None,
+        host: str = "192.168.10.10",
+    ) -> None:
         self.operador = "seidy"
         self.solicitud_id = "sol-acl"
         self.llm = llm or LLMFalso(*llamadas)
         self.registro = RegistroFalso()
         self.aprobaciones = GestorAprobaciones()
-        self.gateway = GatewayFalso(permitido)
+        self.gateway = GatewayFalso(permitido, host=host)
 
 
 def test_permitir_internet_pc1_verifica_la_acl():
@@ -228,3 +246,35 @@ def test_no_propone_cambio_si_el_estado_ya_es_el_deseado():
     assert "__interrupt__" not in salida
     assert "ya está aplicado" in salida["respuesta"]
     assert controlador.gateway.cambios == 0
+
+
+def test_bloquear_internet_de_pc_admin_verifica_su_host():
+    arg_admin = {"equipo": "r2", "host": "192.168.20.10"}
+    controlador = ControladorFalso(
+        LlamadaHerramienta("leer_estado_router", ARG_T1),
+        LlamadaHerramienta("bloquear_internet_pc1", arg_admin),
+        permitido=True,
+        host="192.168.20.10",
+    )
+    grafo = construir_grafo(controlador)
+    config = {"configurable": {"thread_id": controlador.solicitud_id}}
+
+    salida = grafo.invoke(
+        {"instruccion": "Bloqueá el acceso a Internet de PC-ADMIN en r2"}, config
+    )
+    propuesta = salida["__interrupt__"][0].value
+    assert propuesta["argumentos"] == arg_admin
+    assert propuesta["resumen_lectura"]["alias"] == "PC-ADMIN"
+
+    salida = grafo.invoke(
+        Command(
+            resume={
+                "aprobacion_id": propuesta["aprobacion_id"],
+                "aprobado": True,
+                "operador": "seidy",
+            }
+        ),
+        config,
+    )
+    assert "PC-ADMIN (192.168.20.10)" in salida["respuesta"]
+    assert controlador.gateway.cambios == 1

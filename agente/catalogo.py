@@ -2,7 +2,7 @@
 
 Describe las seis operaciones (T1-T6): nombre, descripción para el LLM,
 JSON Schema, tipo (lectura/cambio), roles y asociación fija al ejecutable.
-T1-T4 son las del P1; T5/T6 amplían el catálogo con la ACL de PC1 en r2.
+T1-T4 son las del P1; T5/T6 amplían el catálogo con la ACL compartida de hosts en r2.
 Este módulo no contacta la red: solo define contratos.
 """
 
@@ -29,6 +29,8 @@ __all__ = [
     "T6",
     "PC1_IP",
     "ACL_PC1",
+    "HOSTS_AUTORIZADOS",
+    "SECUENCIA_CATCH_ALL",
     "CATALOGO",
     "obtener",
     "definiciones",
@@ -67,10 +69,19 @@ RUTAS_AUTORIZADAS: dict[str, dict[str, Any]] = {
 VLAN_GESTION = 99
 VLANES_RESERVADAS: frozenset[int] = frozenset({1002, 1003, 1004, 1005})
 
-# T5/T6: host y ACL fijos del laboratorio (P1 §5.4). El modelo no puede elegir
-# otra IP ni otro nombre de ACL: solo decide entre permitir y bloquear.
+# T5/T6: hosts gestionados por la ACL compartida del laboratorio (P1 §5.4).
+# El modelo solo elige uno de estos hosts y la acción (permitir/bloquear); no
+# puede elegir IPs libres, nombres de ACL ni secuencias. La ACL es una sola
+# porque Cisco admite un único `ip access-group` por interfaz y dirección:
+# cada host conserva su ACE cuando se opera sobre otro.
 PC1_IP = "192.168.10.10"
-ACL_PC1 = "NETAGENT_PC1"
+ACL_PC1 = "NETAGENT_PC1"  # nombre histórico; ahora agrupa las ACE de los hosts
+HOSTS_AUTORIZADOS: dict[str, dict[str, Any]] = {
+    PC1_IP: {"alias": "PC1", "vlan": 10, "secuencia": 10},
+    "192.168.20.10": {"alias": "PC-ADMIN", "vlan": 20, "secuencia": 20},
+    "192.168.30.10": {"alias": "PC-SRV30", "vlan": 30, "secuencia": 30},
+}
+SECUENCIA_CATCH_ALL = 100
 
 
 @dataclass(frozen=True)
@@ -168,12 +179,15 @@ _SCHEMA_ACL_PC1: dict[str, Any] = {
         "equipo": {
             "type": "string",
             "enum": ["r2"],
-            "description": "Único router con la ACL de PC1: r2.",
+            "description": "Único router con la ACL compartida de hosts: r2.",
         },
         "host": {
             "type": "string",
-            "enum": [PC1_IP],
-            "description": "Host fijo de la ACL (PC1, VLAN 10). No acepta otras IPs.",
+            "enum": list(HOSTS_AUTORIZADOS),
+            "description": (
+                "Host gestionado por la ACL. Mapeo de alias: PC1=192.168.10.10, "
+                "PC-ADMIN=192.168.20.10, PC-SRV30=192.168.30.10. No acepta otras IPs."
+            ),
         },
     },
     "required": ["equipo", "host"],
@@ -257,10 +271,11 @@ T4 = Herramienta(
 T5 = Herramienta(
     nombre="permitir_internet_pc1",
     descripcion=(
-        "CAMBIO. Permite que PC1 (192.168.10.10) salga a Internet: aplica en r2 la ACL "
-        "NETAGENT_PC1 con `permit ip host 192.168.10.10 any` en la salida hacia R1. "
-        "Es idempotente y requiere aprobación del operador. Usar solo después de leer "
-        "el estado de r2 con leer_estado_router."
+        "CAMBIO. Permite que un host gestionado salga a Internet: actualiza en r2 la ACL "
+        "compartida NETAGENT_PC1 con `permit ip host <host> any` para PC1 "
+        "(192.168.10.10), PC-ADMIN (192.168.20.10) o PC-SRV30 (192.168.30.10), sin "
+        "alterar las reglas de los demás hosts. Es idempotente y requiere "
+        "aprobación del operador. Usar solo después de leer el estado de r2 con leer_estado_router."
     ),
     parametros=_SCHEMA_ACL_PC1,
     tipo="cambio",
@@ -272,10 +287,12 @@ T5 = Herramienta(
 T6 = Herramienta(
     nombre="bloquear_internet_pc1",
     descripcion=(
-        "CAMBIO. Bloquea el acceso a Internet de PC1 (192.168.10.10): aplica en r2 la "
-        "ACL NETAGENT_PC1 con `deny ip host 192.168.10.10 any` y `permit ip any any` "
-        "para no afectar a otros hosts. Es idempotente y requiere aprobación del "
-        "operador. Usar solo después de leer el estado de r2 con leer_estado_router."
+        "CAMBIO. Bloquea el acceso a Internet de un host gestionado: actualiza en r2 la "
+        "ACL compartida NETAGENT_PC1 con `deny ip host <host> any` para PC1 "
+        "(192.168.10.10), PC-ADMIN (192.168.20.10) o PC-SRV30 (192.168.30.10), "
+        "manteniendo el `permit ip any any` final para no afectar a los demás. "
+        "Es idempotente y requiere aprobación del operador. Usar solo después de leer el "
+        "estado de r2 con leer_estado_router."
     ),
     parametros=_SCHEMA_ACL_PC1,
     tipo="cambio",

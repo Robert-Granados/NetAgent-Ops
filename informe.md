@@ -1,258 +1,306 @@
 # Informe de implementación · NetAgent-Ops · Proyecto 2 · Grupo 5
 
-## 1. Resumen
+**ITIEL-13 Redes Programables · UTN Sede San Carlos**
+Seidy Oporta Rodríguez · Robert Granados Pérez · Tiffany Alfaro Valverde
+Entrega final · III Cuatrimestre 2026 · 8 de diciembre de 2026
 
-Se puso en funcionamiento el agente diseñado en el Proyecto 1 sobre un host Linux
-de control (Garuda), fuera de los equipos de red. El sistema interpreta
-instrucciones en español con `qwen3:8b` servido por Ollama, elige herramientas
-mediante *function calling* y solo actúa sobre la red a través de un catálogo
-cerrado de seis herramientas (T1–T6), con validación local, aprobación humana y
-verificación posterior. T1–T4 son las del P1; T5/T6 son una extensión para
-permitir o bloquear el acceso a Internet de PC1 mediante una ACL en r2.
+## 1. Resumen y alcance verificado
 
-Se reensayaron los tres casos del P1 con equipos reales (r1, r2, sw1, sw2) el
-28/11/2026, incluido el caso combinado del §4.3 (T3 → T1 → T2 → T1), y se
-añadieron T1 → T5 → T1 y T1 → T6 → T1. Cada caso se repitió para comprobar
-idempotencia. Los 22 registros de sesión están en `registros/sesiones/` y
-ninguno contiene credenciales.
+NetAgent-Ops pone en funcionamiento el agente diseñado en el Proyecto 1 (P1). Corre en
+un host Linux de control, separado de los equipos de red. El operador escribe un pedido
+en español; Ollama interpreta el pedido y devuelve una llamada estructurada a una
+herramienta del catálogo. Una capa local (el *gateway*) valida la llamada, pide
+aprobación humana cuando hay un cambio, ejecuta un script o playbook fijo y vuelve a
+leer el equipo para verificar. Cada paso queda en un archivo de registro JSONL.
 
-## 2. Arquitectura implementada
+**Alcance del P1 comprobado.** Las cuatro herramientas del P1 (T1–T4) están
+implementadas y funcionan sobre r1, r2, sw1 y sw2. Los tres casos de uso del P1 se
+ejecutaron con equipos reales y se repitieron para comprobar idempotencia:
 
-| Requisito | Implementación |
-|---|---|
-| R1 · agente funcional | CLI `python -m agente.main`; LangGraph con `interrupt()` y reanudación por `thread_id`; `POST /api/chat` a Ollama con `tools` y `stream: false` |
-| R2 · catálogo cerrado | `agente/catalogo.py`: T1–T6 con nombre, descripción para el LLM, JSON Schema estricto, tipo lectura/cambio y ejecutable fijo |
-| R3 · acceso solo por catálogo | `agente/validaciones.py` y `agente/gateway.py`; el modelo nunca elige archivos ni comandos; `subprocess.run(..., shell=False)` con argv como lista |
-| R4 · SSH real | T1/T2 con Netmiko (`cisco_ios`, `ssh_strict`); T3–T6 con Ansible `network_cli` sobre SSH |
-| R5 · confirmación y verificación | `input()` de la CLI + aprobación de un solo uso ligada a operación, argumentos, operador y `solicitud_id` (TTL 5 min); la vuelve a leer con T1 o T3, y T5/T6 se verifican con el campo `acl_pc1` de T1 |
-| R6 · consulta previa e idempotencia | El gateway exige preestado válido; rutas idénticas, VLAN existentes y ACL ya en el estado deseado devuelven `changed: false` o no proponen cambio |
-| R7 · registro por sesión | Un JSONL por sesión con `solicitud → lectura_previa → propuesta → aprobacion → ejecucion → verificacion → resultado`, marcas de tiempo, `solicitud_id`, operador y duración |
-| R8 · secretos fuera de código/prompt | Credenciales en `.env` (ignoreado por Git) o Vault cifrado opcional; redacción antes de escribir registros; claves de host verificadas |
+| Caso P1 | Estado | Registro principal |
+|---|---|---|
+| 4.1 · ruta por defecto en r1 | Ejecutado y verificado | `20261128T193420Z-40e0912409b4.jsonl` |
+| 4.2 · VLAN 30 SERVIDORES | Ejecutado y verificado en ambos switches | `20261128T193707Z-c331b7f0bcb6.jsonl` |
+| 4.3 · diagnóstico combinado T3 → T1 → T2 → T1 | Ejecutado y verificado | `20261128T194033Z-c2af3aa65bdf.jsonl` |
 
-Componentes principales: `agente/grafo.py` (orquestación, incluido el nodo de
-lectura complementaria para el caso combinado), `agente/gateway.py` (única puerta
-de ejecución), `agente/ejecutar_playbook.py` (adaptador T3–T6),
-`herramientas/estado_router.py` y `herramientas/configurar_ruta.py`, y los
-playbooks `leer_vlans.yml`, `crear_vlan.yml`, `permitir_internet_pc1.yml` y
-`bloquear_internet_pc1.yml`.
+La topología, el direccionamiento y el principio de «el LLM no ejecuta nada» se
+mantienen. El catálogo se amplió a T5 y T6 para permitir o bloquear el acceso a Internet
+de los hosts gestionados; es una extensión justificada en la sección 2.2, no un
+reemplazo del catálogo original.
+
+**Estado de la verificación.** Las 47 pruebas automatizadas pasan (`pytest -q tests/`),
+la compilación de los módulos no reporta errores y los registros de sesión usados como
+evidencia no contienen contraseñas ni claves. La evidencia en vivo cubre los tres casos
+del P1 (28/11/2026) y las operaciones de ACL con PC1, PC-ADMIN y PC-SRV30 (28/11 y
+7–8/12/2026).
+
+## 2. Arquitectura implementada y diferencias con el P1
+
+### 2.1. Cómo funciona una instrucción
+
+El recorrido es siempre el mismo, tanto en la terminal (CLI) como en la interfaz web
+local:
+
+| Paso | Qué ocurre | Dónde está implementado |
+|---|---|---|
+| 1. Pedido | El operador escribe la instrucción en español y su nombre de operador. | CLI (`agente/main.py`) o web (`interfaz/web.py`) |
+| 2. Decisión | Ollama recibe la instrucción y las definiciones de herramientas; devuelve `tool_calls` con nombre y argumentos. No ejecuta nada. | `agente/llm.py` |
+| 3. Control | LangGraph ordena lectura → propuesta → aprobación → cambio → verificación. La pausa usa `interrupt()` y un `thread_id`. | `agente/grafo.py` |
+| 4. Validación y puerta única | El gateway valida nombre, esquema, rangos, rol y preestado; para un cambio consume una aprobación de un solo uso (5 min). | `agente/gateway.py`, `validaciones.py`, `aprobaciones.py` |
+| 5. Ejecución fija | La herramienta se asocia siempre al mismo script o playbook. Los argumentos van como lista y con `shell=False`. | `catalogo.py` + scripts/playbooks |
+| 6. Verificación y registro | Se vuelve a leer con T1 o T3 y se escribe un JSONL con solicitud, lectura, propuesta, aprobación, ejecución, verificación y resultado. | `agente/controlador.py`, `registros/sesiones/` |
+
+La arquitectura de cinco capas del P1 se conserva: interfaz, agente de IA,
+catálogo/gateway, ejecución y activos de red. Las credenciales viven en `.env` (fuera de
+Git) o, opcionalmente, en un Vault; nunca se envían al modelo ni al registro. Un error de
+lectura, una aprobación vencida o una verificación que no coincide detienen el flujo: el
+sistema informa fallo o estado incierto y nunca declara éxito.
+
+### 2.2. Diferencias con el P1 y su justificación
+
+| Tema | P1 | Implementación P2 | Justificación |
+|---|---|---|---|
+| Herramientas | Catálogo cerrado de 4 (T1–T4). | T1–T4 sin cambios + T5/T6 para permitir/bloquear Internet a PC1, PC-ADMIN y PC-SRV30. | Extensión pedida en la guía de trabajo: demuestra el mismo ciclo sobre control de acceso. Mantiene el catálogo cerrado, reutiliza T1 para verificar y no altera las cuatro herramientas del P1. |
+| Alcance de T2 | Cualquier red IPv4/prefijo y salto en una red conectada. | Solo destino `0.0.0.0/0` y pares fijos r1→10.0.0.1, r2→10.1.1.1. | Cubre los casos 4.1 y 4.3 del P1 y evita que el modelo inyecte rutas arbitrarias. Es una reducción de alcance deliberada y documentada en el catálogo. |
+| Secretos | Ansible Vault cifrado como mecanismo principal. | `.env` protegido y fuera de Git; Vault disponible como opción. | R8 admite variables de entorno. No hay credenciales en código, prompt, registros ni ZIP; el Vault se entrega como plantilla vacía. |
+| Host de control | Ubuntu 22.04 en 192.168.99.10. | Distribucion Linux de cada integrante; rutas a la topología por `virbr0` y temporizador systemd. | No se contó con la VM Ubuntu separada. El agente sigue fuera de los equipos de red; la IP del gateway DHCP se descubre y las rutas se reaplican solas. |
+| Switches | Cisco IOSvL2, puertos Gi0/x. | IOU, puertos Ethernet0/x. | Es la imagen disponible en el laboratorio. VLAN, trunks y direccionamiento son los del P1; solo cambia el nombre de los puertos. |
+| Interfaz | CLI o chat web. | CLI + interfaz web local en `127.0.0.1:8000`. | El P1 ya preveía una interfaz web. La web usa el mismo Controlador, grafo y gateway; no es una segunda vía de ejecución. |
+| Modelo | Qwen3 8B, con 4B como alternativa. | `qwen3:8b` principal; `qwen3:4b` en sesiones posteriores con menos recursos. | El P1 preveía el fallback. Si el modelo responde en prosa, hay un reintento estructurado y la validación local sigue siendo la que autoriza. |
+| VLAN 30 | El agente crea la VLAN, no asigna puertos de acceso. | Igual: T4 solo crea ID y nombre; los puertos y trunks se preparan aparte. | Se respeta el límite del P1 para no ampliar el catálogo a configuración de puertos. |
 
 ## 3. Catálogo final de herramientas
 
-| ID | Nombre | Tipo | Parámetros | Ejecutable | Salida |
-|---|---|---|---|---|---|
-| T1 | `leer_estado_router` | Lectura | `equipo` ∈ {r1, r2} | `herramientas/estado_router.py` | interfaces + `ruta_por_defecto` |
-| T2 | `configurar_ruta_estatica` | Cambio | `equipo`, `destino` = `0.0.0.0/0`, `siguiente_salto` ∈ {10.0.0.1, 10.1.1.1} | `herramientas/configurar_ruta.py` | `changed`, `verificada` |
-| T3 | `leer_vlans_switches` | Lectura | `targets` ⊆ {sw1, sw2}, `vlan_id` 1–4094 | `ansible/playbooks/leer_vlans.yml` | `results` por switch con `existe`/`nombre` |
-| T4 | `crear_vlan_switches` | Cambio | `targets`, `vlan_id` 2–4094, `vlan_name` `^[A-Z][A-Z0-9_-]{0,31}$` | `ansible/playbooks/crear_vlan.yml` | `results` por switch con `changed`/`verificada` |
-| T5 | `permitir_internet_pc1` | Cambio | `equipo` = `r2`, `host` = `192.168.10.10` | `ansible/playbooks/permitir_internet_pc1.yml` | `changed`, `verificada`, ACL `NETAGENT_PC1` |
-| T6 | `bloquear_internet_pc1` | Cambio | `equipo` = `r2`, `host` = `192.168.10.10` | `ansible/playbooks/bloquear_internet_pc1.yml` | `changed`, `verificada`, ACL `NETAGENT_PC1` |
+Todas las herramientas tienen nombre público, descripción para el modelo, JSON Schema
+estricto (`additionalProperties: false`), tipo lectura o cambio y un ejecutable fijo.
+Solo las de cambio piden aprobación. Las salidas son un único objeto JSON normalizado.
 
-Los pares router/siguiente salto están fijados en `RUTAS_AUTORIZADAS`
-(r1 → 10.0.0.1, r2 → 10.1.1.1), con validación de la red conectada y de las
-interfaces `up/up` antes de escribir. Ansible solo devuelve al modelo el JSON
-normalizado escrito en `resultado_path`; la salida cruda del playbook queda fuera
-del prompt. T5/T6 comparten el esquema: el router, el host y el nombre de la ACL
-son constantes del catálogo (`r2`, `192.168.10.10`, `NETAGENT_PC1`), así que el
-modelo solo decide entre permitir y bloquear. La ACL se aplica en
-`FastEthernet0/0 out` (hacia R1); la regla `permit ip any any` garantiza que
-bloquear a PC1 no afecte a las otras VLAN.
+| ID | Nombre | Tipo | Parámetros validados | Ejecuta | Verifica |
+|---|---|---|---|---|---|
+| T1 | `leer_estado_router` | Lectura | `equipo` ∈ {r1, r2} | `herramientas/estado_router.py` | — |
+| T2 | `configurar_ruta_estatica` | Cambio | `equipo`, `destino` = 0.0.0.0/0, `siguiente_salto` según el par del router | `herramientas/configurar_ruta.py` | T1 |
+| T3 | `leer_vlans_switches` | Lectura | `targets` ⊆ {sw1, sw2} (1–8), `vlan_id` 1–4094 | `ansible/playbooks/leer_vlans.yml` | — |
+| T4 | `crear_vlan_switches` | Cambio | `targets`, `vlan_id` 2–4094 (sin 1002–1005 ni 99), `vlan_name` `^[A-Z][A-Z0-9_-]{0,31}$` | `ansible/playbooks/crear_vlan.yml` | T3 |
+| T5 | `permitir_internet_pc1` | Cambio | `equipo` = r2, `host` ∈ {192.168.10.10, 192.168.20.10, 192.168.30.10} | `ansible/playbooks/permitir_internet_pc1.yml` | T1 |
+| T6 | `bloquear_internet_pc1` | Cambio | Igual que T5 | `ansible/playbooks/bloquear_internet_pc1.yml` | T1 |
+
+Reglas que hacen pequeño y seguro el catálogo:
+
+- **Listas cerradas.** El modelo elige entre alias y valores enumerados; no puede pedir
+  IPs libres, nombres de ACL ni comandos. **T2** exige que las interfaces relevantes
+  estén up/up y que no exista una ruta por defecto distinta. **T4** exige que la VLAN no
+  exista con otro nombre y guarda la configuración. **T5/T6** solo tocan la ACL
+  compartida `NETAGENT_PC1` en r2: secuencias 10 (PC1), 20 (PC-ADMIN), 30 (PC-SRV30) y
+  100 `permit ip any any`; al cambiar un host se conservan las reglas de los otros dos.
+  La ACL se aplica en `FastEthernet0/0 out`.
+- **Salida controlada.** Ansible solo devuelve al modelo el JSON escrito en
+  `resultado_path`; la salida cruda del playbook no entra al prompt. Los scripts Python
+  emiten un único JSON por stdout y los mensajes de depuración van a stderr.
 
 ## 4. Instalación y ejecución
 
+### 4.1. Requisitos
+
+Host Linux (probado en Garuda) con Python 3.11 o superior. Topología del P1 en GNS3: GW,
+r1, r2, sw1 y sw2, con VLAN 10, 20 y 99 creadas, trunks que permitan la 30 y
+subinterfaces de r2 activas. Usuario `netagent` con privilegio 15 y SSHv2 en los cuatro
+equipos; en r2 hay que generar las llaves RSA y actualizar `known_hosts` (sin eso T1
+falla cerrado). Ollama en el mismo host de control. Para `qwen3:8b` se recomiendan 16 GB
+de RAM disponibles.
+
+### 4.2. Instalación
+
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
-.venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
-ollama serve                      # otra terminal
+ansible-galaxy collection install -r ansible/requirements.yml
+ollama serve                         # en otra terminal
 ollama pull qwen3:8b
-cp .env.example .env              # completar credenciales SSH fuera del repo
-python -m agente.main --operador seidy "Revisá r1 y su ruta por defecto"
-python -m agente.main --operador seidy "Creá la VLAN 30 llamada SERVIDORES en sw1 y sw2"
-python -m agente.main --operador seidy "La VLAN 30 está creada, pero el servidor no tiene salida. Revisá los switches y R2."
-python -m agente.main --operador seidy "Dale acceso a Internet a PC1 en r2"
-python -m agente.main --operador seidy "Bloqueá el acceso a Internet de PC1 en r2"
+cp .env.example .env                 # editar usuario/contraseña SSH, operador y modelo
 ```
 
-Las rutas hacia la topología se instalan con `herramientas/rutas_laboratorio.sh`
-y se reaplican con `configuracion/netagent-rutas.timer` (cada 60 s y en cada
-arranque) mediante `ip route replace`. El gateway DHCP de `virbr0` se descubre
-automáticamente.
+Las credenciales se completan solo en `.env`; ese archivo está en `.gitignore`.
 
-## 5. Topología y conectividad
+Las rutas hacia los equipos de GNS3 se instalan una vez y se reaplican solas cada minuto
+y en cada arranque. El script descubre el gateway de `virbr0` por DHCP y usa
+`ip route replace`, así que no se rompe si cambia la IP del gateway:
 
-| Alias | Gestión SSH | Estado |
-|---|---|---|
-| r1 | 10.1.1.1 | OK (`netagent`) |
-| r2 | 192.168.99.1 | OK (`netagent`, SSHv2 tras generar llaves RSA) |
-| sw1 | 192.168.99.11 | OK (`netagent`) |
-| sw2 | 192.168.99.12 | OK (`netagent`) |
+```bash
+sudo install -m 0755 herramientas/rutas_laboratorio.sh /usr/local/bin/netagent-rutas.sh
+sudo install -m 0644 configuracion/netagent-rutas.service configuracion/netagent-rutas.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now netagent-rutas.timer
+/usr/local/bin/netagent-rutas.sh --check      # comprobación sin root
+```
 
-Desde el host de control: `10.1.1.1/32` y `192.168.99.0/24` vía
-`192.168.122.253` dev `virbr0`; temporizador `active`/`enabled`. r2 cambió su
-host key al generar las llaves y se actualizó `~/.ssh/known_hosts` (huella MD5
-`7b92ee3fb766499acdc19a81e3cb005f`). Sin eso, T1 fallaba cerrado por
-`ssh_strict=True`. PC1 es `192.168.10.10/24` en la VLAN 10; gateway
-`192.168.10.1` en `FastEthernet0/1.10`. La interfaz WAN de r2 es
-`FastEthernet0/0` (`10.1.1.2/30`), donde se aplica la ACL en dirección `out`.
+### 4.3. Ejecución
 
-## 6. Evidencia de los casos de uso
+Antes de cada caso se deja el estado inicial desde la consola del equipo, no con el
+agente: caso 1, r1 sin `ip route 0.0.0.0 0.0.0.0 10.0.0.1`; caso 2, VLAN 30 ausente en
+ambos switches; caso 3, VLAN 30 presente y r2 sin ruta por defecto; casos 4 y 5, la ACL
+del host en el estado contrario al pedido. Después se ejecuta la instrucción y se aprueba
+con `SI` (CLI) o con el botón **Aprobar cambio** (web).
 
-Todos los fragmentos proceden de `registros/sesiones/`; se omiten campos no
-pertinentes. El digest del modelo fue
-`500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41`.
+```bash
+.venv/bin/python -m agente.main --operador seidy "Revisá r1 y su ruta por defecto; si no la tiene, agregala vía 10.0.0.1"
+
+# Interfaz web local (opcional, mismas reglas y mismo registro)
+.venv/bin/python -m interfaz.web        # abrir http://127.0.0.1:8000
+```
+
+La aprobación de la web equivale a escribir `SI`; un campo `aprobado` generado por el
+modelo no cuenta. Para comprobar el estado del proyecto:
+
+```bash
+.venv/bin/python -m pytest -q tests/                                  # 47 pruebas
+.venv/bin/python -m compileall -q agente herramientas interfaz
+```
+
+Los registros quedan en `registros/sesiones/<fecha>-<id>.jsonl`.
+
+## 5. Evidencia de los casos de uso
+
+Cada caso incluye un fragmento abreviado del registro real (se omiten marcas de tiempo,
+interfaces no relevantes y campos repetidos) y una captura representativa de la salida del
+agente. El archivo completo de cada sesión está en `registros/sesiones/`. Las sesiones del
+28/11 usaron `qwen3:8b`; las del 7–8/12 usaron `qwen3:8b` y `qwen3:4b`.
 
 ### Caso 1 · r1 sin ruta por defecto
 
-`registros/sesiones/20261128T193420Z-40e0912409b4.jsonl`
-
 ```text
-solicitud       herramienta=leer_estado_router argumentos={"equipo":"r1"}
-lectura_previa  ok=true ruta_por_defecto=null
-propuesta       configurar_ruta_estatica {"destino":"0.0.0.0/0","equipo":"r1","siguiente_salto":"10.0.0.1"}
-aprobacion      aprobado=true
-ejecucion       changed=true verificada=true
-verificacion    leer_estado_router ruta_por_defecto="10.0.0.1"
-resultado       "Cambio aplicado y verificado en r1: ruta por defecto vía 10.0.0.1."
+archivo: 20261128T193420Z-40e0912409b4.jsonl
+solicitud      leer_estado_router {"equipo":"r1"}
+lectura_previa ok=true, ruta_por_defecto=null
+propuesta      configurar_ruta_estatica {"equipo":"r1","destino":"0.0.0.0/0","siguiente_salto":"10.0.0.1"}
+aprobacion     aprobado=true
+ejecucion      ok=true, changed=true, verificada=true
+verificacion   ruta_por_defecto="10.0.0.1"
+resultado      "Cambio aplicado y verificado en r1: ruta por defecto vía 10.0.0.1."
 ```
 
-Repetición: `20261128T195841Z-9b8cab7c20ca.jsonl` → la ruta ya existía y no se
-propuso cambio.
+![Caso 1 · captura de la salida real](evidencia/caso1_evi1.png)
 
-### Caso 2 · crear VLAN 30 SERVIDORES en sw1 y sw2
+*Caso 1 · captura de la salida real.*
 
-`registros/sesiones/20261128T193707Z-c331b7f0bcb6.jsonl`
+Repetición: `20261128T195841Z-9b8cab7c20ca.jsonl` → la lectura ya devuelve `10.0.0.1` y
+no se propone cambio.
 
-```text
-solicitud       herramienta=leer_vlans_switches argumentos={"targets":["sw1","sw2"],"vlan_id":30}
-lectura_previa  sw1={existe:false,nombre:null} sw2={existe:false,nombre:null}
-propuesta       crear_vlan_switches {"targets":["sw1","sw2"],"vlan_id":30,"vlan_name":"SERVIDORES"}
-aprobacion      aprobado=true
-ejecucion       sw1={changed:true,verificada:true} sw2={changed:true,verificada:true}
-verificacion    sw1={existe:true,nombre:"SERVIDORES"} sw2={existe:true,nombre:"SERVIDORES"}
-resultado       "Cambio aplicado y verificado en sw1, sw2: VLAN 30 (SERVIDORES)."
-```
-
-Repetición: `20261128T194523Z-de3326c1b344.jsonl` → la VLAN ya estaba en ambos
-switches y no se propuso cambio.
-
-### Caso 3 · diagnóstico combinado: VLAN creada sin salida
-
-`registros/sesiones/20261128T194033Z-c2af3aa65bdf.jsonl`
+### Caso 2 · VLAN 30 SERVIDORES en sw1 y sw2
 
 ```text
-solicitud       "La VLAN 30 está creada, pero el servidor no tiene salida. Revisá los switches y R2."
-lectura_previa  leer_vlans_switches → sw1={existe:true,nombre:"SERVIDORES"} sw2={existe:true,nombre:"SERVIDORES"}
-solicitud       leer_estado_router argumentos={"equipo":"r2"}
-lectura_previa  r2 ok=true ruta_por_defecto=null
-propuesta       configurar_ruta_estatica {"destino":"0.0.0.0/0","equipo":"r2","siguiente_salto":"10.1.1.1"}
-                motivo="Lectura de switches completada; el router no tiene ruta por defecto."
-aprobacion      aprobado=true
-ejecucion       changed=true verificada=true
-verificacion    leer_estado_router ruta_por_defecto="10.1.1.1"
-resultado       "Cambio aplicado y verificado en r2: ruta por defecto vía 10.1.1.1.
-                 Comprobación previa: VLAN 30 (SERVIDORES) presente en sw1, sw2."
+archivo: 20261128T193707Z-c331b7f0bcb6.jsonl
+solicitud      leer_vlans_switches {"targets":["sw1","sw2"],"vlan_id":30}
+lectura_previa sw1: existe=false · sw2: existe=false
+propuesta      crear_vlan_switches {"targets":["sw1","sw2"],"vlan_id":30,"vlan_name":"SERVIDORES"}
+aprobacion     aprobado=true
+ejecucion      sw1 changed=true verificada=true · sw2 changed=true verificada=true
+verificacion   sw1 y sw2 existe=true nombre="SERVIDORES"
+resultado      "Cambio aplicado y verificado en sw1, sw2: VLAN 30 (SERVIDORES)."
 ```
 
-Repetición: `20261128T195438Z-a4d7243bba5d.jsonl` → VLAN y ruta ya correctas,
-sin cambio.
+![Caso 2 · captura de la salida real](evidencia/caso2_evi1.png)
 
-### Caso 4 · permitir Internet de PC1 en r2 (T5)
+*Caso 2 · captura de la salida real.*
 
-`registros/sesiones/20261128T212836Z-1391b9ae61fe.jsonl`
+Repetición: `20261128T194523Z-de3326c1b344.jsonl` → la VLAN ya existe en ambos switches;
+sin propuesta.
+
+### Caso 3 · VLAN creada pero sin salida (T3 → T1 → T2 → T1)
 
 ```text
-solicitud       herramienta=leer_estado_router argumentos={"equipo":"r2"}
-lectura_previa  acl_pc1={nombre:"NETAGENT_PC1",ace:null,aplicada:false,internet_permitido:null}
-propuesta       permitir_internet_pc1 {"equipo":"r2","host":"192.168.10.10"}
-aprobacion      aprobado=true
-ejecucion       changed=true verificada=true
-verificacion    leer_estado_router acl_pc1.internet_permitido=true
-resultado       "Cambio aplicado y verificado en r2: ACL NETAGENT_PC1 permite a PC1 (192.168.10.10)."
+archivo: 20261128T194033Z-c2af3aa65bdf.jsonl
+solicitud      leer_vlans_switches {"targets":["sw1","sw2"],"vlan_id":30}
+lectura_previa sw1 y sw2 existe=true nombre="SERVIDORES"
+solicitud      leer_estado_router {"equipo":"r2"}
+lectura_previa r2 ok=true, ruta_por_defecto=null
+propuesta      configurar_ruta_estatica {"equipo":"r2","destino":"0.0.0.0/0","siguiente_salto":"10.1.1.1"}
+aprobacion     aprobado=true · verificacion ruta_por_defecto="10.1.1.1"
+resultado      "Cambio aplicado y verificado en r2: ruta por defecto vía 10.1.1.1."
 ```
 
-Repetición: `20261128T213112Z-3b5ccda6203d.jsonl` → la regla ya estaba aplicada
-y no se propuso cambio.
+![Caso 3 · captura de la salida real](evidencia/caso3_evi1.png)
 
-### Caso 5 · bloquear Internet de PC1 en r2 (T6)
+*Caso 3 · captura de la salida real.*
 
-`registros/sesiones/20261128T213343Z-c223ad8c55e9.jsonl`
+Repetición: `20261128T195438Z-a4d7243bba5d.jsonl` → VLAN y ruta ya correctas; no se
+propone cambio.
+
+### Caso 4 · permitir Internet a un host (T5)
 
 ```text
-solicitud       herramienta=leer_estado_router argumentos={"equipo":"r2"}
-lectura_previa  acl_pc1={nombre:"NETAGENT_PC1",ace:"permit",aplicada:true,internet_permitido:true}
-propuesta       bloquear_internet_pc1 {"equipo":"r2","host":"192.168.10.10"}
-aprobacion      aprobado=true
-ejecucion       changed=true verificada=true
-verificacion    leer_estado_router acl_pc1.internet_permitido=false
-resultado       "Cambio aplicado y verificado en r2: ACL NETAGENT_PC1 bloquea a PC1 (192.168.10.10)."
+archivo: 20261128T212836Z-1391b9ae61fe.jsonl · PC1
+lectura_previa acl NETAGENT_PC1: ace="deny", internet_permitido=false
+propuesta      permitir_internet_pc1 {"equipo":"r2","host":"192.168.10.10"}
+aprobacion     aprobado=true
+ejecucion      ok=true, changed=true, verificada=true
+verificacion   acl NETAGENT_PC1: ace="permit", internet_permitido=true
+resultado      "Cambio aplicado y verificado en r2: ACL NETAGENT_PC1 permite a PC1."
 ```
 
-Repetición: `20261128T213609Z-7d1e70ae9aac.jsonl` → estado deseado ya aplicado,
-sin cambio. Configuración final comprobada en r2:
+![Caso 4 · captura de la salida real](evidencia/caso4_evi1.png)
+
+*Caso 4 · captura de la salida real.*
+
+La regla de PC1 se verificó con T1; la repetición `20261128T213112Z-3b5ccda6203d.jsonl`
+no propuso cambios.
+
+La versión multi-host se probó en vivo con bloqueos: PC-ADMIN
+(`20261208T065807Z-e0fb57927741.jsonl`) y PC-SRV30
+(`20261208T070254Z-afda106272b4.jsonl`). La verificación final de esta última muestra las
+tres ACE conviviendo: PC1 `internet_permitido=true`, PC-ADMIN `=false` y PC-SRV30
+`=false`. El permiso en vivo se demostró con PC1; la validación de los tres destinos está
+cubierta por las pruebas del catálogo.
+
+### Caso 5 · bloquear Internet a un host (T6)
 
 ```text
-Extended IP access list NETAGENT_PC1
-    10 deny ip host 192.168.10.10 any
-    20 permit ip any any
-interface FastEthernet0/0
- ip access-group NETAGENT_PC1 out
+archivo: 20261128T213343Z-c223ad8c55e9.jsonl · PC1
+lectura_previa acl NETAGENT_PC1: ace="permit", internet_permitido=true
+propuesta      bloquear_internet_pc1 {"equipo":"r2","host":"192.168.10.10"}
+aprobacion     aprobado=true
+ejecucion      ok=true, changed=true, verificada=true
+verificacion   acl NETAGENT_PC1: ace="deny", internet_permitido=false
+resultado      "Cambio aplicado y verificado en r2: ACL NETAGENT_PC1 bloquea a PC1."
 ```
 
-### Fallos conservados como auditoría
+![Caso 5 · captura de la salida real](evidencia/caso5_evi1.png)
 
-- `20261124T190704Z-3d9de3f73e84.jsonl`: doble confirmación (la CLI de T2 volvía
-  a pedir `SI`); se corrigió con `--aprobado-por-agente`.
-- `20261128T194911Z-e94e83ffe449.jsonl`: tiempo de espera del modelo en la
-  evaluación; la reintención inmediata terminó sin cambios y se registró en
-  `20261128T195438Z-a4d7243bba5d.jsonl`. No se escribió en la red.
-- `20261128T211452Z-7e40d4181c1b.jsonl`: T6 propuesto y aprobado, pero Ansible
-  falló por autenticación en `routers_ios` antes de escribir; se corrigió el
-  inventario para usar las mismas variables de entorno que el grupo de switches.
-  El reintento exitoso está en `20261128T213343Z-c223ad8c55e9.jsonl`.
-- `20261128T212218Z-bd30770d31f0.jsonl`: el modelo respondió en prosa en vez de
-  `tool_calls`; se agregó un único reintento estructurado en `agente/llm.py`.
+*Caso 5 · captura de la salida real.*
 
-## 7. Desviaciones justificadas respecto del P1
+Repetición: `20261128T213609Z-7d1e70ae9aac.jsonl` → estado ya aplicado; sin propuesta.
 
-- **Rutas relativas.** El P1 proponía `/opt/netagent/...`; la implementación usa
-  rutas relativas al repositorio para que el agente arranque sin instalación
-  privilegiada. Las asociaciones herramienta → ejecutable siguen siendo fijas.
-- **Alcance de T2.** `destino` se limita a `0.0.0.0/0` y el siguiente salto a un
-  par cerrado por router, según la guía del laboratorio (§5.1). Cubre los tres
-  casos del P1 y evita rutas arbitrarias generadas por el modelo.
-- **Secretos.** El P1 sugería Ansible Vault cifrado; se usa `.env` en el host de
-  control con Vault opcional. R8 admite variables de entorno, y el inventario
-  cifra opcionalmente con `vault_usuario`/`vault_password`. No hay secretos en
-  el repositorio ni en los entregables. `ansible/group_vars/all/vault.yml` se
-  entrega vacío como plantilla: el laboratorio usa `.env`, sin cifrar.
-- **Extensión T5/T6.** El P2 exige al menos cuatro herramientas y dos playbooks;
-  se mantienen T1–T4 intactos y se agregan dos cambios de ACL como extensión,
-  con verificación reutilizando T1 y campo opcional `acl_pc1`. No hay un
-  playbook de lectura nuevo.
-- **Lectura complementaria.** Para cumplir el caso §4.3 se agregó el nodo
-  `interpretar_segunda`: el modelo pide T3 y T1 en una misma sesión antes de
-  proponer T2, y la propuesta correlaciona ambas lecturas.
-- **Entorno.** El host es Garuda con GNS3 sobre `virbr0`, no el Ubuntu
-  `192.168.99.10` del P1; por eso las rutas persistentes se resuelven por DHCP
-  y se reaplican con un temporizador systemd.
-- **Ensayo histórico.** El 24/11 se usó VLAN 40 `ALMACENAMIENTO` para probar T4;
-  el reensayo final usa la VLAN 30 `SERVIDORES` definida en el P1.
+Ensayos multi-host del 8/12: PC-ADMIN (192.168.20.10) y PC-SRV30 (192.168.30.10) se
+bloquearon con `changed=true` y `persistida=true`. La lectura posterior mostró que el
+bloqueo de un host no cambió el estado de los otros dos.
 
-## 8. Seguridad y verificación
+### Fallo controlado conservado para auditoría
 
-- Argumentos como lista, `shell=False`, alias y rangos validados antes de ejecutar;
-  las lecturas fallidas y las aprobaciones vencidas detienen el flujo.
-- Si la verificación posterior no coincide, se informa estado incierto y nunca
-  éxito. No hay reintentos automáticos de escritura.
-- Los 22 registros fueron inspeccionados: no aparecen contraseñas, claves ni
-  tokens. `.env`, `.venv/` y PDFs de insumos quedan fuera del ZIP.
-- Verificación automatizada: **37 pruebas** (`pytest`), `compileall` OK y
-  `ansible-playbook --syntax-check` OK para los cuatro playbooks.
+El intento `20261128T211452Z-7e40d4181c1b.jsonl` falló antes de escribir en r2: Ansible
+terminó con código 2 y el agente informó «No se ejecutó el cambio». Se corrigió el
+problema y el reintento exitoso quedó en `20261128T213343Z-c223ad8c55e9.jsonl`. El
+registro del fallo se conserva: el agente no declaró éxito ni dejó configuración parcial.
 
-## 9. Conclusión
+## 6. Verificación final, límites y conclusión
 
-Los requisitos R1–R8 están cubiertos y los tres casos del P1 funcionan con
-equipos reales, incluida la secuencia combinada del caso 3. La extensión T5/T6
-también fue ensayada en r2 y deja el acceso de PC1 bloqueado de forma
-idempotente y verificada. El informe, el código, los registros y el ZIP de
-entrega (`P2_Final_Grupo5.zip`) conforman la entrega final.
+Los requisitos R1–R8 se cumplen con la implementación descrita: agente con *function
+calling* en un host Linux (R1), catálogo de seis herramientas con scripts y playbooks
+(R2), ejecución solo por catálogo (R3), SSH real con Netmiko y Ansible (R4), aprobación y
+verificación posterior (R5), consulta previa e idempotencia (R6), un JSONL por sesión
+(R7) y secretos fuera de código y prompt (R8). Las 47 pruebas automatizadas pasan y la
+compilación de los módulos no reporta errores; los registros revisados no contienen
+contraseñas ni claves.
+
+**Límites que conviene declarar en la defensa.** La verificación de T5/T6 comprueba el
+estado de la ACL, no una navegación real a Internet; la salida de extremo a extremo
+depende de GW y del NAT del laboratorio. El permiso multi-host en vivo solo se demostró
+con PC1; PC-ADMIN y PC-SRV30 tienen evidencia en vivo de bloqueo y validación
+automatizada de esos destinos en el catálogo. La interfaz web escucha solo en
+`127.0.0.1` y no agrega autenticación de red: no debe exponerse en `0.0.0.0`. Todo el
+alcance es de laboratorio; no se autoriza su uso en una red productiva.
+
+**Conclusión.** El P1 quedó implementado y demostrado en los tres casos previstos, con la
+arquitectura de cinco capas y el catálogo T1–T4 intactos. Las diferencias son acotadas y
+están justificadas: T5/T6, T2 limitado a la ruta por defecto, `.env` en lugar de Vault y
+el host de control junto a GNS3. El informe, el código y los registros permiten reproducir
+cada caso.

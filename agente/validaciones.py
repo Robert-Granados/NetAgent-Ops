@@ -13,8 +13,7 @@ from typing import Any
 
 from .catalogo import (
     ACL_PC1,
-    CATALOGO,
-    PC1_IP,
+    HOSTS_AUTORIZADOS,
     RUTAS_AUTORIZADAS,
     ROLES_PERMITIDOS,
     ROUTERS,
@@ -29,6 +28,7 @@ from .catalogo import (
 __all__ = [
     "ErrorValidacion",
     "validar_equipo",
+    "validar_host",
     "validar_targets",
     "validar_vlan_id",
     "validar_vlan_name",
@@ -55,6 +55,30 @@ def validar_equipo(equipo: Any) -> str:
             f"Equipo no autorizado: {equipo!r}. Use uno de {', '.join(ROUTERS)}."
         )
     return equipo
+
+
+def validar_host(host: Any) -> str:
+    if not isinstance(host, str) or host not in HOSTS_AUTORIZADOS:
+        raise ErrorValidacion(
+            "Host no autorizado para la ACL: "
+            f"{host!r}. Permitidos: {', '.join(HOSTS_AUTORIZADOS)}."
+        )
+    return host
+
+
+def _validar_acl_host(acl: Any, contexto: str) -> dict[str, Any]:
+    _requerir(acl, ("nombre", "host", "ace", "aplicada", "internet_permitido"), contexto)
+    if acl["nombre"] != ACL_PC1 or acl["host"] not in HOSTS_AUTORIZADOS:
+        raise ErrorValidacion(f"{contexto}: ACL o host inesperado.")
+    if acl["ace"] is not None and acl["ace"] not in ("permit", "deny", "indeterminado"):
+        raise ErrorValidacion(f"{contexto}: ace inválido.")
+    if not isinstance(acl["aplicada"], bool):
+        raise ErrorValidacion(f"{contexto}: aplicada debe ser bool.")
+    if acl["internet_permitido"] is not None and not isinstance(
+        acl["internet_permitido"], bool
+    ):
+        raise ErrorValidacion(f"{contexto}: internet_permitido inválido.")
+    return acl
 
 
 def validar_rol(rol: str, herramienta: Herramienta | str) -> None:
@@ -184,12 +208,11 @@ def validar_llamada(nombre: Any, argumentos: Any) -> tuple[Herramienta, dict[str
             "vlan_name": validar_vlan_name(argumentos["vlan_name"]),
         }
     elif nombre in ("permitir_internet_pc1", "bloquear_internet_pc1"):
-        if argumentos["equipo"] != "r2" or argumentos["host"] != PC1_IP:
+        if argumentos["equipo"] != "r2":
             raise ErrorValidacion(
-                "Solo se autoriza la ACL de PC1 en r2 con el host fijo "
-                f"{PC1_IP} (ACL {ACL_PC1})."
+                f"Solo se autoriza la ACL de hosts en r2 (se pidió {argumentos['equipo']!r})."
             )
-        normalizado = {"equipo": "r2", "host": PC1_IP}
+        normalizado = {"equipo": "r2", "host": validar_host(argumentos["host"])}
     else:  # falla cerrada ante futuras altas del catálogo sin validación explícita
         raise HerramientaDesconocida(f"No hay validación definida para {nombre}.")
 
@@ -224,21 +247,17 @@ def validar_salida(nombre: str, salida: Any) -> dict[str, Any]:
             raise ErrorValidacion(f"Salida de {nombre}: ruta_por_defecto inválida.")
         acl = obj.get("acl_pc1")
         if acl is not None:
-            _requerir(
-                acl,
-                ("nombre", "host", "ace", "aplicada", "internet_permitido"),
-                "acl_pc1",
-            )
-            if acl["nombre"] != ACL_PC1 or acl["host"] != PC1_IP:
-                raise ErrorValidacion(f"Salida de {nombre}: ACL de PC1 inesperada.")
-            if acl["ace"] not in (None, "permit", "deny", "indeterminado"):
-                raise ErrorValidacion(f"Salida de {nombre}: ace inválido.")
-            if not isinstance(acl["aplicada"], bool):
-                raise ErrorValidacion(f"Salida de {nombre}: aplicada debe ser bool.")
-            if acl["internet_permitido"] not in (None, True, False):
-                raise ErrorValidacion(
-                    f"Salida de {nombre}: internet_permitido inválido."
-                )
+            _validar_acl_host(acl, f"Salida de {nombre}: acl_pc1")
+        acls = obj.get("acls")
+        if acls is not None:
+            if not isinstance(acls, dict):
+                raise ErrorValidacion(f"Salida de {nombre}: acls debe ser un objeto.")
+            for host, entrada in acls.items():
+                if host not in HOSTS_AUTORIZADOS:
+                    raise ErrorValidacion(
+                        f"Salida de {nombre}: host no autorizado en acls ({host!r})."
+                    )
+                _validar_acl_host(entrada, f"Salida de {nombre}: acls[{host}]")
 
     elif nombre == "configurar_ruta_estatica":
         _requerir(obj, ("equipo", "destino", "siguiente_salto", "changed", "verificada"), nombre)
@@ -276,7 +295,7 @@ def validar_salida(nombre: str, salida: Any) -> dict[str, Any]:
             obj["operation"] != nombre
             or obj["equipo"] != "r2"
             or obj["acl"] != ACL_PC1
-            or obj["host"] != PC1_IP
+            or obj["host"] not in HOSTS_AUTORIZADOS
             or not isinstance(obj["results"], list)
         ):
             raise ErrorValidacion(f"Salida de {nombre}: operación o destino inesperado.")

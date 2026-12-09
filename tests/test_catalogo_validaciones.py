@@ -75,10 +75,9 @@ def test_llamadas_validas_se_normalizan():
     assert args_vlan["vlan_id"] == 30
 
     for nombre in ("permitir_internet_pc1", "bloquear_internet_pc1"):
-        _, args_acl = validar_llamada(
-            nombre, {"equipo": "r2", "host": "192.168.10.10"}
-        )
-        assert args_acl == {"equipo": "r2", "host": "192.168.10.10"}
+        for host in ("192.168.10.10", "192.168.20.10", "192.168.30.10"):
+            _, args_acl = validar_llamada(nombre, {"equipo": "r2", "host": host})
+            assert args_acl == {"equipo": "r2", "host": host}
 
 
 def test_validacion_de_salidas():
@@ -138,6 +137,67 @@ def test_validacion_de_salidas():
     salida_acl["host"] = "192.168.10.11"
     with pytest.raises(ErrorValidacion):
         validar_salida("bloquear_internet_pc1", salida_acl)
+
+
+def test_validacion_de_acl_compartida_para_varios_hosts():
+    salida_t1 = {
+        "ok": True,
+        "equipo": "r2",
+        "plataforma": "cisco_ios",
+        "interfaces": [],
+        "ruta_por_defecto": None,
+        "acl_pc1": {
+            "nombre": "NETAGENT_PC1",
+            "host": "192.168.10.10",
+            "ace": "deny",
+            "aplicada": True,
+            "internet_permitido": False,
+        },
+        "acls": {
+            "192.168.10.10": {
+                "nombre": "NETAGENT_PC1",
+                "host": "192.168.10.10",
+                "ace": "deny",
+                "aplicada": True,
+                "internet_permitido": False,
+            },
+            "192.168.20.10": {
+                "nombre": "NETAGENT_PC1",
+                "host": "192.168.20.10",
+                "ace": "permit",
+                "aplicada": True,
+                "internet_permitido": True,
+            },
+            "192.168.30.10": {
+                "nombre": "NETAGENT_PC1",
+                "host": "192.168.30.10",
+                "ace": None,
+                "aplicada": True,
+                "internet_permitido": False,
+            },
+        },
+        "errores": [],
+    }
+    assert validar_salida("leer_estado_router", salida_t1) is salida_t1
+
+    salida_acl = {
+        "ok": True,
+        "operation": "bloquear_internet_pc1",
+        "equipo": "r2",
+        "acl": "NETAGENT_PC1",
+        "host": "192.168.20.10",
+        "changed": True,
+        "verificada": True,
+        "results": [
+            {"equipo": "r2", "ok": True, "changed": True, "verificada": True}
+        ],
+        "errores": [],
+    }
+    assert validar_salida("bloquear_internet_pc1", salida_acl) is salida_acl
+
+    salida_t1["acls"]["192.168.40.10"] = salida_t1["acls"]["192.168.20.10"]
+    with pytest.raises(ErrorValidacion):
+        validar_salida("leer_estado_router", salida_t1)
 
 
 def test_extraccion_de_tool_calls():

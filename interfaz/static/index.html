@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetAgent-Ops</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap');
+
+    :root {
+      --bg: #000000;
+      --panel: #050805;
+      --panel2: #070b07;
+      --line: #143614;
+      --line2: #1f4d1f;
+      --text: #5f8d68;
+      --strong: #eafff1;
+      --accent: #39ff7a;
+      --accent-dim: #2bbf5c;
+      --accent-faint: #1c7a3c;
+      --amber: #ffd24a;
+      --cyan: #5cf6ff;
+      --danger: #ff6b6b;
+      --glow: 0 0 8px rgba(57,255,122,.45), 0 0 24px rgba(57,255,122,.18);
+      --radius: 6px;
+    }
+
+    * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-thumb { background: var(--line2); border-radius: 3px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::selection { background: rgba(57,255,122,.30); color: var(--strong); }
+
+    html, body { margin: 0; min-height: 100%; background: var(--bg); }
+
+    body {
+      background:
+        radial-gradient(900px 620px at 100% 0%, rgba(57,255,122,.08), transparent 55%),
+        radial-gradient(820px 620px at 0% 45%, rgba(57,255,122,.05), transparent 55%),
+        #000000;
+      color: var(--text);
+      font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 14px;
+      line-height: 1.55;
+      letter-spacing: .01em;
+    }
+
+    /* CRT scanlines over the whole viewport. */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9999;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(0,0,0,.34) 0px,
+        rgba(0,0,0,.34) 1px,
+        transparent 1px,
+        transparent 4px
+      );
+      mix-blend-mode: multiply;
+      opacity: .5;
+    }
+
+    /* Faint vignette, like a monitor edge. */
+    body::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9998;
+      background: radial-gradient(ellipse at center, transparent 58%, rgba(0,0,0,.55) 100%);
+    }
+
+    /* Fake terminal window frame. */
+    .app {
+      position: relative;
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      height: 100vh;
+      gap: 14px;
+      padding: 54px 16px 16px;
+      max-width: 1600px;
+      margin: 0 auto;
+    }
+
+    .app::before {
+      content: "netagent@ops:~/NetAgent-Ops";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 38px;
+      display: flex;
+      align-items: center;
+      padding-left: 68px;
+      border-bottom: 1px solid var(--line2);
+      background-color: #030603;
+      background-image:
+        radial-gradient(circle at 18px 19px, #ff5f56 0 5px, transparent 5.5px),
+        radial-gradient(circle at 36px 19px, #ffbd2e 0 5px, transparent 5.5px),
+        radial-gradient(circle at 54px 19px, #27c93f 0 5px, transparent 5.5px);
+      background-repeat: no-repeat;
+      color: var(--accent-dim);
+      font-size: .72rem;
+      letter-spacing: .08em;
+      text-shadow: 0 0 6px rgba(57,255,122,.25);
+    }
+
+    .app::after {
+      content: "[local] 127.0.0.1:8000";
+      position: absolute;
+      top: 0;
+      right: 16px;
+      height: 38px;
+      display: flex;
+      align-items: center;
+      color: var(--accent-faint);
+      font-size: .68rem;
+      letter-spacing: .08em;
+      pointer-events: none;
+    }
+
+    .sidebar, .main {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow:
+        inset 0 0 0 1px rgba(20,54,20,.22),
+        0 0 30px rgba(57,255,122,.03);
+      overflow: hidden;
+    }
+
+    .sidebar { display: flex; flex-direction: column; min-width: 0; }
+
+    .brand {
+      padding: 18px 18px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-family: inherit;
+      font-size: 1.35rem !important;
+      font-weight: 800;
+      letter-spacing: .04em;
+      text-transform: uppercase;
+      color: var(--strong);
+      text-shadow: var(--glow);
+    }
+
+    .brand h1::before {
+      content: "$ ";
+      color: var(--cyan);
+      text-shadow: 0 0 8px rgba(92,246,255,.4);
+    }
+
+    .brand h1::after {
+      content: "_";
+      margin-left: 2px;
+      color: var(--accent);
+      animation: parpadeo 1.1s steps(1) infinite;
+    }
+
+    .brand p {
+      margin: 8px 0 0;
+      color: var(--text);
+      font-size: .78rem;
+      line-height: 1.5;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 14px;
+      padding: 5px 9px;
+      border-radius: 4px;
+      background: rgba(57,255,122,.04);
+      color: var(--accent-dim);
+      font-size: .68rem;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      border: 1px solid var(--line2);
+    }
+
+    .pill::before { content: "["; color: var(--accent-faint); }
+    .pill::after { content: "]"; color: var(--accent-faint); }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber);
+      box-shadow: 0 0 8px rgba(255,210,74,.8), 0 0 18px rgba(255,210,74,.35);
+      animation: latido 1.6s ease-in-out infinite;
+    }
+
+    .side-section { padding: 14px 16px 0; }
+
+    .side-section h2 {
+      margin: 0 0 10px;
+      font-size: .68rem;
+      text-transform: uppercase;
+      letter-spacing: .14em;
+      color: var(--accent-dim);
+      font-weight: 600;
+    }
+
+    .side-section h2::before { content: "$ "; color: var(--cyan); }
+
+    .sessions { padding: 0 10px 12px; overflow: auto; flex: 1; }
+
+    .session-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      color: var(--text);
+      border: 1px solid transparent;
+      border-left: 2px solid var(--line);
+      padding: 9px 10px;
+      border-radius: var(--radius);
+      cursor: pointer;
+      margin-bottom: 6px;
+      transition: background .15s ease, border-color .15s ease;
+      font: inherit;
+    }
+
+    .session-item::before { content: "[ ] "; color: var(--accent-faint); }
+    .session-item:hover { background: rgba(57,255,122,.05); border-color: var(--line2); }
+    .session-item:hover::before { content: "[x] "; color: var(--accent); }
+
+    .session-item .id {
+      font-size: .68rem;
+      color: var(--accent-faint);
+      font-family: inherit;
+      letter-spacing: .04em;
+    }
+
+    .session-item .msg {
+      margin-top: 4px;
+      font-size: .8rem;
+      line-height: 1.4;
+      color: var(--text);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .session-item .status {
+      margin-top: 5px;
+      font-size: .66rem;
+      color: var(--accent-faint);
+      text-transform: uppercase;
+      letter-spacing: .08em;
+    }
+
+    .session-item .status[data-estado="ok"] { color: var(--accent-dim); }
+    .session-item .status[data-estado="error"] { color: var(--danger); }
+    .session-item .status[data-estado="cancelada"] { color: var(--amber); }
+
+    .main { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; }
+
+    .topbar {
+      padding: 15px 20px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      align-items: center;
+      background: rgba(57,255,122,.015);
+    }
+
+    .topbar h2 {
+      margin: 0;
+      font-size: .98rem;
+      font-weight: 700;
+      color: var(--strong);
+      text-shadow: 0 0 8px rgba(57,255,122,.18);
+    }
+
+    .topbar h2::before { content: "> "; color: var(--cyan); }
+
+    .topbar p { margin: 4px 0 0; color: var(--text); font-size: .74rem; }
+
+    .status-badge {
+      padding: 5px 9px;
+      border-radius: 4px;
+      font-size: .68rem;
+      border: 1px solid var(--line2);
+      color: var(--accent-dim);
+      background: rgba(57,255,122,.03);
+      white-space: nowrap;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+    }
+
+    .status-badge::before { content: "● "; color: var(--accent-faint); }
+
+    .status-badge.live {
+      color: var(--amber);
+      border-color: rgba(255,210,74,.35);
+      background: rgba(255,210,74,.06);
+      text-shadow: 0 0 8px rgba(255,210,74,.25);
+    }
+
+    .status-badge.live::before,
+    .status-badge.warn::before { color: var(--amber); }
+
+    .status-badge.warn {
+      color: var(--amber);
+      border-color: rgba(255,210,74,.35);
+      background: rgba(255,210,74,.05);
+    }
+
+    .status-badge.ok {
+      color: var(--accent);
+      border-color: var(--line2);
+      text-shadow: var(--glow);
+    }
+
+    .status-badge.ok::before { color: var(--accent); }
+
+    .status-badge.err {
+      color: var(--danger);
+      border-color: rgba(255,107,107,.35);
+      background: rgba(255,107,107,.05);
+    }
+
+    .status-badge.err::before { color: var(--danger); }
+
+    .content { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+
+    .chat {
+      padding: 20px;
+      overflow: auto;
+      min-width: 0;
+      background: rgba(0,0,0,.2);
+    }
+
+    .timeline-panel {
+      border-left: 1px solid var(--line);
+      padding: 18px;
+      overflow: auto;
+      background: #030603;
+    }
+
+    .timeline-panel h3 {
+      margin: 0 0 12px;
+      font-size: .68rem;
+      text-transform: uppercase;
+      letter-spacing: .14em;
+      color: var(--accent-dim);
+      font-weight: 600;
+    }
+
+    .timeline-panel h3::before { content: "> "; color: var(--cyan); }
+
+    .msg { margin-bottom: 16px; max-width: 920px; }
+
+    .msg .meta {
+      font-size: .68rem;
+      color: var(--accent-faint);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: .1em;
+    }
+
+    .bubble {
+      padding: 11px 13px;
+      border-radius: var(--radius);
+      line-height: 1.55;
+      font-size: .86rem;
+      border: 1px solid var(--line);
+      background: var(--panel2);
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+
+    .msg.user .bubble {
+      background: rgba(57,255,122,.045);
+      border-color: var(--line2);
+    }
+
+    .msg.user .bubble::before { content: "$ "; color: var(--cyan); }
+    .msg.system .bubble { background: rgba(57,255,122,.03); border-color: var(--line2); color: #b9d9c1; }
+    .msg.system .bubble::before { content: "> "; color: var(--accent); }
+    .msg.agent .bubble { background: #070b07; border-color: var(--line); }
+
+    .bubble.error {
+      border-color: rgba(255,107,107,.5);
+      box-shadow: inset 0 0 0 1px rgba(255,107,107,.1);
+    }
+
+    .bubble.error::before { content: "! "; color: var(--danger); }
+
+    .card {
+      margin-top: 10px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 11px;
+    }
+
+    .card h4 {
+      margin: 0 0 8px;
+      font-size: .7rem;
+      color: var(--accent-dim);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .1em;
+    }
+
+    .card h4::before { content: "[x] "; color: var(--accent-faint); }
+
+    .kv {
+      display: grid;
+      grid-template-columns: 130px 1fr;
+      gap: 6px 10px;
+      font-size: .78rem;
+    }
+
+    .kv .k { color: var(--accent-faint); text-transform: uppercase; letter-spacing: .06em; }
+
+    .kv .v {
+      font-family: inherit;
+      font-size: .76rem;
+      color: #a9c9b1;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    pre.json {
+      margin: 0;
+      padding: 10px;
+      background: #020402;
+      border-radius: var(--radius);
+      overflow: auto;
+      font-size: .72rem;
+      line-height: 1.55;
+      color: #9fbfa7;
+      border: 1px solid var(--line);
+    }
+
+    .actions { display: flex; gap: 8px; margin-top: 12px; }
+
+    button { font: inherit; }
+
+    .btn {
+      padding: 8px 11px;
+      border-radius: var(--radius);
+      border: 1px solid var(--line2);
+      background: transparent;
+      color: var(--accent-dim);
+      cursor: pointer;
+      transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      font-size: .72rem;
+    }
+
+    .btn::before { content: "> "; color: var(--accent-faint); }
+    .btn:hover { background: rgba(57,255,122,.08); color: var(--strong); box-shadow: 0 0 12px rgba(57,255,122,.12); }
+    .btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
+
+    .btn.primary {
+      background: rgba(57,255,122,.08);
+      border-color: var(--accent-faint);
+      color: var(--accent);
+      text-shadow: 0 0 8px rgba(57,255,122,.35);
+    }
+
+    .btn.primary:hover { background: rgba(57,255,122,.16); border-color: var(--accent); }
+
+    .btn.danger { color: var(--danger); border-color: rgba(255,107,107,.3); }
+    .btn.danger::before { color: var(--danger); }
+    .btn.danger:hover { background: rgba(255,107,107,.08); }
+
+    .timeline { display: flex; flex-direction: column; gap: 8px; }
+
+    .step {
+      display: grid;
+      grid-template-columns: 28px 1fr;
+      gap: 8px;
+      align-items: start;
+    }
+
+    .step .icon {
+      width: auto;
+      height: auto;
+      border-radius: 0;
+      margin-top: 0;
+      background: none;
+      box-shadow: none;
+      font-size: .72rem;
+      color: var(--accent-faint);
+    }
+
+    .step .icon::before { content: "[ ]"; }
+    .step.active .icon::before { content: "[~]"; color: var(--amber); }
+    .step.done .icon::before { content: "[x]"; color: var(--accent); text-shadow: var(--glow); }
+    .step.error .icon::before { content: "[!]"; color: var(--danger); }
+
+    .step .label { font-size: .78rem; color: var(--text); }
+    .step .detail { font-size: .68rem; color: var(--accent-faint); margin-top: 2px; line-height: 1.4; word-break: break-word; }
+    .step.active .label { color: var(--strong); }
+    .step.done .label { color: var(--accent-dim); }
+    .step.error .label { color: var(--danger); }
+
+    .composer {
+      padding: 14px 20px 16px;
+      border-top: 1px solid var(--line);
+      background: #030603;
+    }
+
+    .composer::after {
+      content: "on branch main  ·  [clean]  ·  qwen3:8b  ·  local";
+      display: block;
+      margin-top: 10px;
+      color: var(--accent-faint);
+      font-size: .64rem;
+      letter-spacing: .08em;
+    }
+
+    .composer-row {
+      display: grid;
+      grid-template-columns: 180px 1fr auto;
+      gap: 10px;
+      align-items: end;
+    }
+
+    label {
+      display: block;
+      font-size: .66rem;
+      color: var(--accent-dim);
+      margin-bottom: 5px;
+      text-transform: uppercase;
+      letter-spacing: .1em;
+    }
+
+    label::before { content: "> "; color: var(--cyan); }
+
+    input, textarea {
+      width: 100%;
+      background: #020402;
+      color: var(--strong);
+      border: 1px solid var(--line2);
+      border-radius: var(--radius);
+      padding: 9px 10px;
+      font: inherit;
+      font-size: .82rem;
+      outline: none;
+      caret-color: var(--accent);
+    }
+
+    input:focus, textarea:focus {
+      border-color: var(--accent-faint);
+      box-shadow: 0 0 0 1px rgba(57,255,122,.15), 0 0 18px rgba(57,255,122,.08);
+    }
+
+    textarea { resize: vertical; min-height: 46px; max-height: 180px; }
+
+    .hint { margin-top: 8px; color: var(--accent-faint); font-size: .68rem; }
+    .hint::before { content: "$ "; color: var(--cyan); }
+
+    .empty { color: var(--text); font-size: .82rem; padding: 24px 0; }
+    .empty::before { content: "> "; color: var(--cyan); }
+
+    @keyframes parpadeo { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+    @keyframes latido { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+
+    @media (max-width: 1100px) {
+      .content { grid-template-columns: 1fr; }
+      .timeline-panel { border-left: 0; border-top: 1px solid var(--line); }
+    }
+
+    @media (max-width: 900px) {
+      .app { grid-template-columns: 1fr; height: auto; min-height: 100vh; }
+      .sidebar { max-height: 280px; }
+      .composer-row { grid-template-columns: 1fr; }
+      .app::after { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>NetAgent-Ops</h1>
+        <p>Interfaz local para operar el agente con aprobación humana, verificación y auditoría.</p>
+        <div class="pill"><span class="dot"></span>Local · sesión segura</div>
+      </div>
+      <div class="side-section"><h2>Sesiones recientes</h2></div>
+      <div class="sessions" id="sessions"></div>
+    </aside>
+
+    <main class="main">
+      <div class="topbar">
+        <div>
+          <h2>Consola del agente</h2>
+          <p>Las herramientas solo se ejecutan por el gateway. Los cambios siempre piden aprobación.</p>
+        </div>
+        <div class="status-badge" id="statusBadge">Listo</div>
+      </div>
+
+      <div class="content">
+        <section class="chat" id="chat">
+          <div class="empty" id="emptyState">Escribí una instrucción, por ejemplo: <em>“Revisá el estado de r1 y su ruta por defecto.”</em></div>
+        </section>
+        <aside class="timeline-panel">
+          <h3>Actividad</h3>
+          <div class="timeline" id="timeline"></div>
+        </aside>
+      </div>
+
+      <div class="composer">
+        <div class="composer-row">
+          <div>
+            <label for="operador">Operador</label>
+            <input id="operador" value="tiffany" autocomplete="off">
+          </div>
+          <div>
+            <label for="instruccion">Instrucción</label>
+            <textarea id="instruccion" placeholder="Ej.: Revisá el estado de r1 y su ruta por defecto."></textarea>
+          </div>
+          <div>
+            <button class="btn primary" id="sendBtn">Enviar</button>
+          </div>
+        </div>
+        <div class="hint">Tip: para cambios, la UI mostrará una tarjeta de aprobación. Nada se escribe en los equipos sin tu confirmación.</div>
+      </div>
+    </main>
+  </div>
+
+<script>
+const chat = document.getElementById('chat');
+const timeline = document.getElementById('timeline');
+const sessionsEl = document.getElementById('sessions');
+const statusBadge = document.getElementById('statusBadge');
+const sendBtn = document.getElementById('sendBtn');
+const instruccionEl = document.getElementById('instruccion');
+const operadorEl = document.getElementById('operador');
+const emptyState = document.getElementById('emptyState');
+let currentSession = null;
+let currentEventSource = null;
+let pendingApproval = null;
+
+function setStatus(text, cls='') {
+  statusBadge.textContent = text;
+  statusBadge.className = 'status-badge' + (cls ? ' ' + cls : '');
+}
+function esc(text) { return String(text ?? ''); }
+function addMsg(kind, title, text) {
+  emptyState.style.display = 'none';
+  const wrap = document.createElement('div');
+  wrap.className = 'msg ' + kind;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  meta.textContent = title;
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = esc(text);
+  wrap.append(meta, bubble);
+  chat.appendChild(wrap);
+  chat.scrollTop = chat.scrollHeight;
+  return bubble;
+}
+function addCard(bubble, title, obj) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  const h4 = document.createElement('h4');
+  h4.textContent = title;
+  const pre = document.createElement('pre');
+  pre.className = 'json';
+  pre.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+  card.append(h4, pre);
+  bubble.appendChild(card);
+  chat.scrollTop = chat.scrollHeight;
+}
+function addApprovalCard(propuesta) {
+  pendingApproval = propuesta;
+  const bubble = addMsg('system', 'Aprobación requerida', propuesta.motivo || 'Se propone un cambio en la red.');
+  const card = document.createElement('div');
+  card.className = 'card';
+  const h4 = document.createElement('h4'); h4.textContent = 'Propuesta de cambio';
+  const kv = document.createElement('div'); kv.className = 'kv';
+  const rows = [
+    ['Operación', propuesta.operacion],
+    ['Argumentos', JSON.stringify(propuesta.argumentos || {}, null, 2)],
+    ['Operador', propuesta.operador],
+    ['Solicitud', propuesta.solicitud_id],
+    ['Expira', propuesta.expira],
+  ];
+  for (const [k,v] of rows) {
+    const kk = document.createElement('div'); kk.className='k'; kk.textContent=k;
+    const vv = document.createElement('div'); vv.className='v'; vv.textContent=esc(v);
+    kv.append(kk,vv);
+  }
+  const actions = document.createElement('div'); actions.className='actions';
+  const ok = document.createElement('button'); ok.className='btn primary'; ok.textContent='Aprobar cambio';
+  const no = document.createElement('button'); no.className='btn danger'; no.textContent='Rechazar';
+  ok.onclick = () => resolveApproval(true, ok, no);
+  no.onclick = () => resolveApproval(false, ok, no);
+  actions.append(ok,no);
+  card.append(h4, kv, actions);
+  bubble.appendChild(card);
+  chat.scrollTop = chat.scrollHeight;
+  setStatus('Esperando aprobación', 'warn');
+  step('aprobacion', 'Esperando aprobación humana', propuesta.operacion, 'active');
+  const restante = Date.parse(propuesta.expira || '') - Date.now();
+  if (Number.isFinite(restante) && restante > 0) {
+    setTimeout(() => {
+      if (pendingApproval !== propuesta) return;
+      ok.disabled = no.disabled = true;
+      setStatus('Aprobación vencida', 'warn');
+      step('aprobacion', 'Aprobación vencida', 'Solicitá una nueva propuesta', 'error');
+    }, restante);
+  }
+}
+async function resolveApproval(aprobado, okBtn, noBtn) {
+  if (!currentSession || !pendingApproval) return;
+  if (pendingApproval.expira && Date.parse(pendingApproval.expira) <= Date.now()) {
+    okBtn.disabled = noBtn.disabled = true;
+    addMsg('system', 'Aprobación vencida', 'La propuesta superó los 5 minutos. Solicitá una nueva.');
+    step('aprobacion', 'Aprobación vencida', 'No se envió ninguna decisión', 'error');
+    setStatus('Aprobación vencida', 'warn');
+    pendingApproval = null;
+    return;
+  }
+  okBtn.disabled = noBtn.disabled = true;
+  setStatus(aprobado ? 'Aprobando…' : 'Rechazando…', 'live');
+  try {
+    const r = await fetch('/api/approve/' + currentSession, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({aprobado})
+    });
+    if (!r.ok) throw new Error(await r.text());
+    addMsg('user', 'Decisión del operador', aprobado ? 'SI — cambio aprobado.' : 'NO — cambio rechazado.');
+    step('aprobacion', aprobado ? 'Aprobación concedida' : 'Aprobación rechazada', '', aprobado ? 'done' : 'error');
+    pendingApproval = null;
+  } catch (e) {
+    okBtn.disabled = noBtn.disabled = false;
+    addMsg('system', 'Error', 'No se pudo enviar la decisión: ' + e.message);
+  }
+}
+function clearTimeline() { timeline.innerHTML = ''; }
+function step(id, label, detail='', state='active') {
+  let el = timeline.querySelector('[data-step="'+id+'"]');
+  if (!el) {
+    el = document.createElement('div'); el.className='step'; el.dataset.step=id;
+    const icon = document.createElement('div'); icon.className='icon';
+    const body = document.createElement('div');
+    const l = document.createElement('div'); l.className='label';
+    const d = document.createElement('div'); d.className='detail';
+    body.append(l,d); el.append(icon, body); timeline.appendChild(el);
+  }
+  el.className = 'step ' + state;
+  el.querySelector('.label').textContent = label;
+  el.querySelector('.detail').textContent = detail || '';
+}
+async function loadSessions() {
+  try {
+    const r = await fetch('/api/sessions');
+    const items = await r.json();
+    sessionsEl.innerHTML = '';
+    for (const it of items) {
+      const btn = document.createElement('button');
+      btn.className = 'session-item';
+      const id = document.createElement('div'); id.className='id'; id.textContent = it.id;
+      const msg = document.createElement('div'); msg.className='msg'; msg.textContent = it.instruccion || it.respuesta || '(sin instrucción)';
+      const st = document.createElement('div'); st.className='status';
+      st.dataset.estado = it.estado || 'pendiente';
+      st.textContent = ({ok:'completada', error:'con errores', cancelada:'cancelada', pendiente:'registrada'})[it.estado]
+        || (it.ok === false ? 'con errores' : it.ok === true ? 'completada' : 'registrada');
+      btn.append(id,msg,st);
+      btn.onclick = () => loadSessionDetail(it.id);
+      sessionsEl.appendChild(btn);
+    }
+  } catch {}
+}
+async function loadSessionDetail(id) {
+  try {
+    const r = await fetch('/api/sessions/' + id);
+    const events = await r.json();
+    chat.innerHTML = ''; emptyState.style.display='none'; clearTimeline();
+    for (const ev of events) {
+      if (ev.evento === 'solicitud') addMsg('user', 'Instrucción', ev.datos?.instruccion || JSON.stringify(ev.datos));
+      if (ev.evento === 'lectura_previa') { const b=addMsg('system','Lectura','Herramienta: '+ev.datos?.herramienta); addCard(b,'Salida',ev.datos?.salida); }
+      if (ev.evento === 'propuesta') { const b=addMsg('system','Propuesta registrada','Se generó una propuesta de cambio.'); addCard(b,'Propuesta',ev.datos?.propuesta); }
+      if (ev.evento === 'aprobacion') addMsg('user','Aprobación', ev.datos?.aprobado ? 'Aprobada' : 'Rechazada');
+      if (ev.evento === 'ejecucion') { const b=addMsg('system','Ejecución','Herramienta: '+ev.datos?.herramienta); addCard(b,'Salida',ev.datos?.salida); }
+      if (ev.evento === 'verificacion') { const b=addMsg('system','Verificación','Herramienta: '+ev.datos?.herramienta); addCard(b,'Salida',ev.datos?.salida); }
+      if (ev.evento === 'resultado') {
+        const conError = (ev.datos?.errores?.length || 0) > 0 || String(ev.datos?.respuesta || '').startsWith('No se ejecutó');
+        const b = addMsg(conError ? 'system' : 'agent', conError ? 'Resultado con error' : 'Resultado', ev.datos?.respuesta || '');
+        if (conError) b.classList.add('error');
+        if (ev.datos?.errores?.length) addCard(b, 'Errores', ev.datos.errores);
+        if (ev.datos?.verificacion) addCard(b,'Verificación', ev.datos.verificacion);
+      }
+      if (ev.evento === 'error' || ev.evento === 'rechazo') addMsg('system','Error', ev.datos?.motivo || JSON.stringify(ev.datos));
+    }
+    setStatus('Sesión cargada');
+  } catch(e) { addMsg('system','Error','No se pudo cargar la sesión: '+e.message); }
+}
+function connectEvents(sessionId) {
+  if (currentEventSource) currentEventSource.close();
+  const es = new EventSource('/api/events/' + sessionId);
+  currentEventSource = es;
+  const on = (name, fn) => es.addEventListener(name, e => fn(JSON.parse(e.data || '{}')));
+  on('estado', d => { step('estado', 'Procesando', d.estado, 'active'); setStatus('Trabajando…', 'live'); });
+  on('lectura_inicio', d => { step('lectura', 'Leyendo dispositivo', d.herramienta + ' ' + JSON.stringify(d.argumentos||{}), 'active'); setStatus('Leyendo…', 'live'); });
+  on('lectura_ok', d => { step('lectura', 'Lectura completada', d.herramienta, 'done'); const b=addMsg('system','Lectura', 'Herramienta: '+d.herramienta); addCard(b,'Salida', d.salida); });
+  on('propuesta', d => { addApprovalCard(d.propuesta); });
+  on('aprobacion', d => { step('aprobacion', d.aprobado ? 'Aprobación concedida' : 'Aprobación rechazada', '', d.aprobado ? 'done':'error'); });
+  on('ejecucion_inicio', d => { step('ejecucion','Ejecutando cambio', d.herramienta, 'active'); setStatus('Ejecutando cambio…','live'); });
+  on('ejecucion_ok', d => { step('ejecucion','Cambio ejecutado', d.herramienta, 'done'); const b=addMsg('system','Ejecución','Herramienta: '+d.herramienta); addCard(b,'Salida', d.salida); });
+  on('verificacion_inicio', d => { step('verificacion','Verificando', d.herramienta, 'active'); setStatus('Verificando…','live'); });
+  on('verificacion_ok', d => { step('verificacion','Verificación completada', d.herramienta, 'done'); });
+  on('error', d => { step('error','Error', d.motivo || '', 'error'); addMsg('system','Error', d.motivo || JSON.stringify(d)); setStatus('Error','err'); });
+  on('final', d => {
+    const estado = d.estado || (d.errores?.length ? 'error' : 'ok');
+    const esError = estado === 'error';
+    const cancelada = estado === 'cancelada';
+    const b = addMsg(esError || cancelada ? 'system' : 'agent', esError ? 'Resultado con error' : cancelada ? 'Resultado cancelado' : 'Resultado', d.respuesta || '');
+    if (esError) b.classList.add('error');
+    if (d.errores?.length) addCard(b, 'Errores', d.errores);
+    if (d.verificacion) addCard(b,'Verificación final', d.verificacion);
+    addCard(b,'Registro de auditoría', d.registro || '');
+    step('final', esError ? 'Finalizado con error' : cancelada ? 'Cancelado' : 'Finalizado', esError ? 'Revisá el detalle' : cancelada ? 'Sin cambios en la red' : 'Completado', esError ? 'error' : cancelada ? 'error' : 'done');
+    setStatus(esError ? 'Error' : cancelada ? 'Cancelado' : 'Completado', esError ? 'err' : cancelada ? 'warn' : 'ok');
+    sendBtn.disabled = false;
+    loadSessions();
+    es.close();
+  });
+  es.onerror = () => { /* EventSource retries; final closes it */ };
+}
+async function send() {
+  const instruccion = instruccionEl.value.trim();
+  const operador = operadorEl.value.trim() || 'tiffany';
+  if (!instruccion) return;
+  sendBtn.disabled = true;
+  clearTimeline();
+  addMsg('user', 'Tú · ' + operador, instruccion);
+  step('envio','Instrucción recibida','Enviando al agente', 'active');
+  setStatus('Iniciando…', 'live');
+  try {
+    const r = await fetch('/api/chat', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({instruccion, operador})
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || JSON.stringify(data));
+    currentSession = data.session_id;
+    step('envio','Sesión iniciada', data.sesion_registro, 'done');
+    connectEvents(currentSession);
+    instruccionEl.value = '';
+  } catch(e) {
+    addMsg('system','Error','No se pudo iniciar: ' + e.message);
+    step('envio','Falló el inicio', e.message, 'error');
+    setStatus('Error','err');
+    sendBtn.disabled = false;
+  }
+}
+sendBtn.onclick = send;
+instruccionEl.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+loadSessions();
+setStatus('Listo');
+</script>
+</body>
+</html>

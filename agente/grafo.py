@@ -15,7 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from . import validaciones as val
-from .catalogo import PC1_IP, definiciones, verificacion_de
+from .catalogo import HOSTS_AUTORIZADOS, definiciones, verificacion_de
 from .controlador import Controlador
 
 __all__ = ["EstadoAgente", "construir_grafo"]
@@ -34,10 +34,10 @@ SISTEMA_CAMBIO = (
     "del catálogo si la lectura justifica la corrección y los parámetros son válidos: "
     "configurar_ruta_estatica solo después de leer_estado_router; crear_vlan_switches "
     "solo después de leer_vlans_switches. Para permitir o bloquear el acceso a Internet "
-    "de PC1 usá permitir_internet_pc1 o bloquear_internet_pc1, siempre después de leer "
-    "el estado de r2. El operador debe aprobar explícitamente; tu "
-    "respuesta no aprueba nada. Si el estado deseado ya existe o la lectura falló, no "
-    "propongas ningún cambio y explicá por qué. Respondé en español."
+    "de un host gestionado (PC1, PC-ADMIN o PC-SRV30) usá permitir_internet_pc1 o "
+    "bloquear_internet_pc1, siempre después de leer el estado de r2. El operador debe "
+    "aprobar explícitamente; tu respuesta no aprueba nada. Si el estado deseado ya existe "
+    "o la lectura falló, no propongas ningún cambio y explicá por qué. Respondé en español."
 )
 
 SISTEMA_SEGUNDA_LECTURA = (
@@ -46,6 +46,86 @@ SISTEMA_SEGUNDA_LECTURA = (
     "herramienta de LECTURA con los argumentos del esquema. No propongas cambios aún, "
     "no inventes datos y no incluyas credenciales. Respondé en español."
 )
+
+
+def _resumir_router(salida: dict[str, Any]) -> str:
+    equipo = salida.get("equipo") or "el router"
+    ruta = salida.get("ruta_por_defecto") or "sin ruta por defecto"
+    interfaces = [i for i in salida.get("interfaces") or [] if isinstance(i, dict)]
+    activas = [
+        str(i.get("nombre")) + (f" ({i['ip']})" if i.get("ip") else "")
+        for i in interfaces
+        if i.get("estado") == "up" and i.get("protocolo") == "up"
+    ]
+    caidas = [
+        str(i.get("nombre"))
+        for i in interfaces
+        if i.get("estado") != "up" or i.get("protocolo") != "up"
+    ]
+    tramo = f"{equipo}: ruta por defecto {ruta}"
+    if activas:
+        tramo += "; interfaces activas " + ", ".join(activas)
+    if caidas:
+        tramo += "; sin enlace " + ", ".join(caidas)
+    acls = salida.get("acls")
+    if not isinstance(acls, dict) or not acls:
+        acl_unica = salida.get("acl_pc1") or {}
+        acls = {acl_unica.get("host"): acl_unica} if acl_unica.get("host") else {}
+    detalle_acls: list[str] = []
+    for acl in acls.values():
+        if not isinstance(acl, dict) or not acl.get("host"):
+            continue
+        alias = acl.get("alias") or acl["host"]
+        if acl.get("aplicada") is not True:
+            estado = "sin ACL aplicada"
+        elif acl.get("internet_permitido") is True:
+            estado = "con Internet permitido"
+        elif acl.get("internet_permitido") is False:
+            estado = "bloqueado hacia Internet"
+        else:
+            estado = "con reglas contradictorias"
+        detalle_acls.append(f"{alias} ({acl['host']}) {estado}")
+    if detalle_acls:
+        tramo += "; " + "; ".join(detalle_acls)
+    return tramo + "."
+
+
+def _resumir_vlans(salida: dict[str, Any]) -> str:
+    vlan = salida.get("vlan_id")
+    presentes: list[str] = []
+    ausentes: list[str] = []
+    for resultado in salida.get("results") or []:
+        if not isinstance(resultado, dict) or not resultado.get("equipo"):
+            continue
+        etiqueta = str(resultado["equipo"])
+        if resultado.get("nombre"):
+            etiqueta += f" ({resultado['nombre']})"
+        (presentes if resultado.get("existe") else ausentes).append(etiqueta)
+    partes: list[str] = []
+    if presentes:
+        partes.append(f"VLAN {vlan} presente en " + ", ".join(presentes))
+    if ausentes:
+        partes.append(f"VLAN {vlan} ausente en " + ", ".join(ausentes))
+    return "; ".join(partes) + "." if partes else ""
+
+
+def _resumir_lecturas(lecturas: list[dict[str, Any]]) -> str:
+    """Resumen en español de las lecturas ya ejecutadas.
+
+    Se usa cuando el modelo no devuelve texto publicable (por ejemplo, gastó
+    los tokens en el razonamiento y no llegó a responder). El operador ve
+    igualmente el estado leído en lugar de un mensaje vacío de contenido.
+    """
+    partes: list[str] = []
+    for item in lecturas:
+        salida = item.get("salida") or {}
+        if not salida.get("ok"):
+            continue
+        if item.get("nombre") == "leer_estado_router":
+            partes.append(_resumir_router(salida))
+        elif item.get("nombre") == "leer_vlans_switches":
+            partes.append(_resumir_vlans(salida))
+    return " ".join(parte for parte in partes if parte)
 
 
 class EstadoAgente(TypedDict, total=False):
@@ -128,6 +208,7 @@ def construir_grafo(
             operador=controlador.operador,
             modelo=llm.modelo,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_inicio", herramienta=llamada.nombre, argumentos=args)
         try:
             salida = gateway.ejecutar(
                 llamada.nombre,
@@ -137,6 +218,7 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=llamada.nombre, motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada.nombre, motivo=str(error))
             return {
                 "mensajes": mensajes,
                 "errores": [str(error)],
@@ -150,6 +232,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_ok", herramienta=llamada.nombre, argumentos=args, salida=salida, duracion_ms=gateway.duracion_ms)
         return {
             "mensajes": mensajes
             + [
@@ -238,6 +321,7 @@ def construir_grafo(
             operador=controlador.operador,
             modelo=llm.modelo,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_inicio", herramienta=llamada.nombre, argumentos=args)
         try:
             salida = gateway.ejecutar(
                 llamada.nombre,
@@ -247,6 +331,7 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=llamada.nombre, motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada.nombre, motivo=str(error))
             return {"errores": [str(error)]}
         registro.evento(
             "lectura_previa",
@@ -255,6 +340,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("lectura_ok", herramienta=llamada.nombre, argumentos=args, salida=salida, duracion_ms=gateway.duracion_ms)
         return {
             "mensajes": mensajes
             + [
@@ -276,7 +362,12 @@ def construir_grafo(
     def evaluar(state: EstadoAgente) -> dict[str, Any]:
         lectura = state["lectura_previa"]
         if not lectura.get("ok"):
-            motivos = "; ".join(str(e) for e in lectura.get("errores", []))
+            motivos = "; ".join(
+                str(e) for e in lectura.get("errores", []) if str(e).strip()
+            ) or (
+                "la lectura no devolvió datos válidos de los equipos; "
+                "revisá conectividad y credenciales SSH"
+            )
             return {
                 "errores": [f"Lectura fallida: {motivos}"],
                 "respuesta": (
@@ -313,6 +404,7 @@ def construir_grafo(
                 "respuesta": "No pude evaluar la lectura; no se propuso ningún cambio.",
             }
         if not llamadas:
+            resumen_lectura = _resumir_lecturas(lecturas_realizadas)
             # qwen3:8b responde a veces en prosa aunque reciba `tools`; se le
             # pide una sola vez que use la interfaz estructurada. El rechazo
             # sigue siendo conservador si vuelve a fallar.
@@ -323,12 +415,23 @@ def construir_grafo(
                     for palabra in ("permit", "bloque", "acceso", "internet")
                 )
             ):
-                respuesta = llm.chat_reforzado(mensajes, definiciones(nombres=cambios))
-                llamadas = llm.llamadas(respuesta)
+                try:
+                    respuesta = llm.chat_reforzado(mensajes, definiciones(nombres=cambios))
+                    llamadas = llm.llamadas(respuesta)
+                except Exception as error:
+                    return {
+                        "errores": [f"Fallo del modelo al evaluar: {error}"],
+                        "respuesta": "No pude evaluar la lectura; no se propuso ningún cambio.",
+                    }
             if not llamadas:
+                if texto := llm.texto(respuesta):
+                    return {"respuesta": texto}
+                if resumen_lectura:
+                    return {
+                        "respuesta": resumen_lectura + " No se propone ningún cambio."
+                    }
                 return {
-                    "respuesta": llm.texto(respuesta)
-                    or "La lectura no justifica un cambio; no se propuso ninguna acción.",
+                    "respuesta": "La lectura no justifica un cambio; no se propuso ninguna acción.",
                 }
 
         llamada = llamadas[0]
@@ -438,11 +541,19 @@ def construir_grafo(
                     "errores": ["La propuesta no corresponde a la lectura previa de r2."],
                     "respuesta": "La propuesta no corresponde al router diagnosticado; no se continúa.",
                 }
-            acl = lectura.get("acl_pc1") or {}
+            acls = lectura.get("acls") or {}
+            acl = acls.get(args["host"])
+            if not isinstance(acl, dict):
+                acl = lectura.get("acl_pc1") or {}
+            if acl.get("host") != args["host"]:
+                return {
+                    "errores": ["La lectura previa no incluye el host solicitado."],
+                    "respuesta": "La lectura previa no incluye el host solicitado; no se continúa.",
+                }
             deseado = nombre_cambio == "permitir_internet_pc1"
             if acl.get("ace") == "indeterminado":
                 return {
-                    "errores": ["La ACL de PC1 tiene reglas contradictorias."],
+                    "errores": ["La ACL del host tiene reglas contradictorias."],
                     "respuesta": "La ACL requiere revisión manual; no se propone un cambio.",
                 }
             if acl.get("internet_permitido") is deseado:
@@ -451,6 +562,7 @@ def construir_grafo(
                         "El estado deseado ya está aplicado en r2; no se propone un cambio."
                     )
                 }
+            alias = HOSTS_AUTORIZADOS[args["host"]]["alias"]
             estado_actual = (
                 "permitido"
                 if acl.get("internet_permitido") is True
@@ -460,12 +572,13 @@ def construir_grafo(
             )
             motivo = (
                 f"r2 no tiene la regla que {'permite' if deseado else 'bloquea'} "
-                f"el tráfico de PC1 ({PC1_IP}) hacia Internet."
+                f"el tráfico de {alias} ({args['host']}) hacia Internet."
             )
             resumen = {
                 "equipo": lectura.get("equipo"),
                 "acl": acl.get("nombre"),
-                "host": PC1_IP,
+                "host": args["host"],
+                "alias": alias,
                 "estado_actual": estado_actual,
                 "aplicada": acl.get("aplicada"),
             }
@@ -482,6 +595,7 @@ def construir_grafo(
         propuesta["motivo"] = motivo
         propuesta["resumen_lectura"] = resumen
         registro.evento("propuesta", propuesta=propuesta)
+        if hasattr(controlador, "emitir"): controlador.emitir("propuesta", propuesta=propuesta)
         return {
             "llamada_cambio": {"nombre": llamada.nombre, "argumentos": args},
             "lectura_previa": lectura,
@@ -503,13 +617,16 @@ def construir_grafo(
             aprobacion_id=propuesta.get("aprobacion_id"),
             operador=controlador.operador,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("aprobacion", aprobado=bool(decision.get("aprobado")), aprobacion_id=propuesta.get("aprobacion_id"))
         if not decision.get("aprobado"):
+            if hasattr(controlador, "emitir"): controlador.emitir("cancelado", respuesta="El operador no aprobó el cambio.")
             return {
                 "ejecucion": {"ok": False, "cancelado": True},
                 "respuesta": "El operador no aprobó el cambio. No se escribió en el equipo.",
             }
 
         llamada = state["llamada_cambio"]
+        if hasattr(controlador, "emitir"): controlador.emitir("ejecucion_inicio", herramienta=llamada["nombre"], argumentos=llamada["argumentos"])
         try:
             salida = gateway.ejecutar(
                 llamada["nombre"],
@@ -521,8 +638,10 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=llamada["nombre"], motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=llamada["nombre"], motivo=str(error))
             return {
                 "ejecucion": {"ok": False, "errores": [str(error)]},
+                "errores": [str(error)],
                 "respuesta": f"No se ejecutó el cambio: {error}",
             }
         registro.evento(
@@ -532,6 +651,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("ejecucion_ok", herramienta=llamada["nombre"], salida=salida, duracion_ms=gateway.duracion_ms)
         return {"ejecucion": salida}
 
     def verificar(state: EstadoAgente) -> dict[str, Any]:
@@ -546,6 +666,7 @@ def construir_grafo(
                 "targets": cambio["argumentos"]["targets"],
                 "vlan_id": cambio["argumentos"]["vlan_id"],
             }
+        if hasattr(controlador, "emitir"): controlador.emitir("verificacion_inicio", herramienta=nombre, argumentos=args)
         try:
             salida = gateway.ejecutar(
                 nombre,
@@ -555,8 +676,10 @@ def construir_grafo(
             )
         except Exception as error:
             registro.evento("error", herramienta=nombre, motivo=str(error))
+            if hasattr(controlador, "emitir"): controlador.emitir("error", herramienta=nombre, motivo=str(error))
             return {
                 "verificacion": {"ok": False, "errores": [str(error)]},
+                "errores": [f"La verificación falló: {error}"],
                 "respuesta": f"El cambio se ejecutó, pero la verificación falló: {error}",
             }
         registro.evento(
@@ -566,6 +689,7 @@ def construir_grafo(
             salida=salida,
             duracion_ms=gateway.duracion_ms,
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("verificacion_ok", herramienta=nombre, salida=salida, duracion_ms=gateway.duracion_ms)
 
         argumentos = cambio["argumentos"]
         if cambio["nombre"] == "configurar_ruta_estatica":
@@ -584,16 +708,21 @@ def construir_grafo(
             detalle = f"VLAN {argumentos['vlan_id']} ({esperado})"
             objetivo = ", ".join(sorted(argumentos["targets"]))
         elif cambio["nombre"] in ("permitir_internet_pc1", "bloquear_internet_pc1"):
-            acl = salida.get("acl_pc1") or {}
+            acls = salida.get("acls") or {}
+            acl = acls.get(argumentos["host"])
+            if not isinstance(acl, dict):
+                acl = salida.get("acl_pc1") or {}
             deseado = cambio["nombre"] == "permitir_internet_pc1"
             exito = (
                 bool(salida.get("ok"))
+                and acl.get("host") == argumentos["host"]
                 and acl.get("aplicada") is True
                 and acl.get("internet_permitido") is deseado
             )
+            alias = HOSTS_AUTORIZADOS[argumentos["host"]]["alias"]
             detalle = (
                 f"ACL {acl.get('nombre')} "
-                f"{'permite' if deseado else 'bloquea'} a PC1 ({PC1_IP})"
+                f"{'permite' if deseado else 'bloquea'} a {alias} ({argumentos['host']})"
             )
             objetivo = "r2"
         else:  # falla cerrada
@@ -605,6 +734,10 @@ def construir_grafo(
         if not exito:
             return {
                 "verificacion": salida,
+                "errores": [
+                    "La lectura posterior no confirmó el estado esperado; "
+                    "se requiere verificación manual."
+                ],
                 "respuesta": (
                     "La lectura posterior no confirmó el estado esperado. "
                     "Informe estado incierto y verifique manualmente antes de reintentar."
@@ -637,6 +770,7 @@ def construir_grafo(
             errores=state.get("errores", []),
             verificacion=state.get("verificacion"),
         )
+        if hasattr(controlador, "emitir"): controlador.emitir("resultado", respuesta=texto, errores=state.get("errores", []), verificacion=state.get("verificacion"))
         return {"respuesta": texto}
 
     grafo = StateGraph(EstadoAgente)

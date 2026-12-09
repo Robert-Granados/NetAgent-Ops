@@ -27,6 +27,7 @@ try:  # ejecución directa: python herramientas/configurar_ruta.py
         analizar_interfaces,
         analizar_ruta_por_defecto,
         cargar_entorno,
+        mensaje_error_conexion,
         obtener_host,
     )
 except ModuleNotFoundError:  # importación como paquete desde las pruebas
@@ -34,12 +35,14 @@ except ModuleNotFoundError:  # importación como paquete desde las pruebas
         analizar_interfaces,
         analizar_ruta_por_defecto,
         cargar_entorno,
+        mensaje_error_conexion,
         obtener_host,
     )
 
 
 DESTINO_PERMITIDO = "0.0.0.0/0"
 CONSULTA_CONFIG = "show running-config | include ^ip route 0[.]0[.]0[.]0 +0[.]0[.]0[.]0"
+CONSULTA_GUARDADA = "show startup-config | include ^ip route 0[.]0[.]0[.]0 +0[.]0[.]0[.]0"
 PATRON_ERROR_IOS = r"(?m)^\s*%"
 
 # Pares aprobados por el laboratorio (espejo de agente/catalogo.py). El gateway
@@ -97,6 +100,15 @@ def consultar_ruta(router, siguiente_salto: str) -> bool:
     ):
         return True
     raise ValueError("La ruta por defecto existente difiere o su instalación no se pudo confirmar.")
+
+
+def consultar_ruta_guardada(router, siguiente_salto: str) -> bool:
+    """Comprueba que la ruta también esté en la configuración de arranque."""
+    guardada = router.send_command(CONSULTA_GUARDADA)
+    lineas = [
+        " ".join(linea.split()) for linea in guardada.splitlines() if linea.strip()
+    ]
+    return lineas == [comando_ruta(siguiente_salto)]
 
 
 def validar_enlaces(router, configuracion: dict[str, object]) -> None:
@@ -159,6 +171,7 @@ def configurar_ruta(
         "siguiente_salto": siguiente_salto,
         "changed": False,
         "verificada": False,
+        "persistida": False,
         "errores": [],
     }
     escribiendo = False
@@ -188,6 +201,16 @@ def configurar_ruta(
                     resultado["changed"] = True
                     if not consultar_ruta(router, salto):
                         raise ValueError("La lectura posterior indica que la ruta sigue ausente.")
+                    salida_guardado = router.send_command("write memory")
+                    if "OK" not in salida_guardado.upper():
+                        raise ValueError(
+                            "Cisco IOS no confirmó el guardado en la configuración de arranque."
+                        )
+                    if not consultar_ruta_guardada(router, salto):
+                        raise ValueError(
+                            "La ruta no aparece en startup-config después de guardar."
+                        )
+                    resultado["persistida"] = True
 
         resultado.update(ok=True, verificada=True)
 
@@ -195,8 +218,8 @@ def configurar_ruta(
         resultado["errores"].append("El operador interrumpió la operación.")
     except NetmikoAuthenticationException:
         resultado["errores"].append(f"{equipo} rechazó las credenciales SSH.")
-    except (NetmikoTimeoutException, ReadTimeout):
-        resultado["errores"].append("Se agotó el tiempo de espera de SSH o de la consulta.")
+    except (NetmikoTimeoutException, ReadTimeout) as error:
+        resultado["errores"].append(mensaje_error_conexion(error))
     except ConfigInvalidException:
         resultado["errores"].append("Cisco IOS rechazó el comando de configuración.")
     except (SSHException, OSError):
