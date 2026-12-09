@@ -362,7 +362,12 @@ def construir_grafo(
     def evaluar(state: EstadoAgente) -> dict[str, Any]:
         lectura = state["lectura_previa"]
         if not lectura.get("ok"):
-            motivos = "; ".join(str(e) for e in lectura.get("errores", []))
+            motivos = "; ".join(
+                str(e) for e in lectura.get("errores", []) if str(e).strip()
+            ) or (
+                "la lectura no devolvió datos válidos de los equipos; "
+                "revisá conectividad y credenciales SSH"
+            )
             return {
                 "errores": [f"Lectura fallida: {motivos}"],
                 "respuesta": (

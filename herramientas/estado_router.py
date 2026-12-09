@@ -30,6 +30,21 @@ PATRON_GATEWAY = re.compile(
 # Sincronizado con agente/catalogo.py (T5/T6); T1 solo lee este estado.
 PC1_IP = "192.168.10.10"
 ACL_PC1 = "NETAGENT_PC1"
+
+
+def mensaje_error_conexion(error: Exception) -> str:
+    """Traduce fallos de Netmiko/Paramiko a un motivo útil para el operador."""
+    detalle = str(error).lower()
+    if "host key" in detalle or "host key verification" in detalle:
+        return (
+            "La clave SSH del equipo cambió o no está en known_hosts. "
+            "Actualizá ~/.ssh/known_hosts con la clave actual del equipo."
+        )
+    if isinstance(error, ReadTimeout):
+        return "El equipo no respondió a la consulta dentro del tiempo esperado."
+    return "Se agotó el tiempo de espera de la conexión SSH."
+
+
 HOSTS: dict[str, dict[str, Any]] = {
     PC1_IP: {"alias": "PC1", "secuencia": 10},
     "192.168.20.10": {"alias": "PC-ADMIN", "secuencia": 20},
@@ -268,8 +283,8 @@ def main() -> int:
 
     except NetmikoAuthenticationException:
         resultado["errores"].append("El router rechazó las credenciales SSH.")
-    except (NetmikoTimeoutException, ReadTimeout):
-        resultado["errores"].append("Se agotó el tiempo de espera de la conexión o de la consulta.")
+    except (NetmikoTimeoutException, ReadTimeout) as error:
+        resultado["errores"].append(mensaje_error_conexion(error))
     except (SSHException, OSError):
         resultado["errores"].append("Falló SSH. Revisá la conectividad y la clave en known_hosts.")
     except ValueError as error:

@@ -1,0 +1,2 @@
+{"ts": "2026-12-08T23:20:33.267247+00:00", "sesion_id": "20261208T232033Z-56e10232bc05", "evento": "sesion_iniciada", "datos": {"operador": "robert", "solicitud_id": "56e10232bc05", "modelo": "qwen3:8b"}}
+{"ts": "2026-12-08T23:20:33.315902+00:00", "sesion_id": "20261208T232033Z-56e10232bc05", "evento": "resultado", "datos": {"respuesta": "No pude interpretar la instrucción; no se ejecutó ninguna herramienta.", "errores": ["Fallo del modelo: No se pudo contactar Ollama en http://127.0.0.1:11434: <urlopen error [Errno 111] Connection refused>"], "verificacion": null}}

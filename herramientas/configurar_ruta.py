@@ -27,6 +27,7 @@ try:  # ejecución directa: python herramientas/configurar_ruta.py
         analizar_interfaces,
         analizar_ruta_por_defecto,
         cargar_entorno,
+        mensaje_error_conexion,
         obtener_host,
     )
 except ModuleNotFoundError:  # importación como paquete desde las pruebas
@@ -34,6 +35,7 @@ except ModuleNotFoundError:  # importación como paquete desde las pruebas
         analizar_interfaces,
         analizar_ruta_por_defecto,
         cargar_entorno,
+        mensaje_error_conexion,
         obtener_host,
     )
 
@@ -216,8 +218,8 @@ def configurar_ruta(
         resultado["errores"].append("El operador interrumpió la operación.")
     except NetmikoAuthenticationException:
         resultado["errores"].append(f"{equipo} rechazó las credenciales SSH.")
-    except (NetmikoTimeoutException, ReadTimeout):
-        resultado["errores"].append("Se agotó el tiempo de espera de SSH o de la consulta.")
+    except (NetmikoTimeoutException, ReadTimeout) as error:
+        resultado["errores"].append(mensaje_error_conexion(error))
     except ConfigInvalidException:
         resultado["errores"].append("Cisco IOS rechazó el comando de configuración.")
     except (SSHException, OSError):
